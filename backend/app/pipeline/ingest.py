@@ -17,9 +17,10 @@ Two routes, chosen by file extension:
      uses this to say "moved" instead of "removed + added");
    - straight horizontal/vertical strokes (and the edges of stroked rectangles) become *ruling lines*; table
      parsers use them to find column boundaries.
-   A PDF page with fewer than 5 words but with an embedded image is a scanned page: it is marked
-   ``text_source = "ocr"`` and its words are left for the OCR step.
+   A PDF page with fewer than 5 words but with an embedded image is a scanned page: it is rendered at CROP_DPI
+   and OCR'd (ocr.py), and the boxes are scaled back to PDF points. ``text_source = "ocr"``.
 2. Image (PNG, JPG, TIFF incl. multi-page): one sheet per image page, sizes in pixels, ``text_source = "ocr"``.
+   Words come from OCR at full resolution; table grid lines from morphology (ocr.detect_grid_lines).
 
 Ingest does not touch the database. ``ingest()`` returns a summary whose sheet fields match the ``Sheet`` model;
 the job runner stores them.
@@ -35,6 +36,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -42,6 +44,7 @@ import numpy as np
 import pymupdf
 
 from app import config
+from app.pipeline import ocr
 from app.pipeline.textutils import group_segments, rot_from_dir
 
 VECTOR_EXT = {".pdf", ".svg"}
@@ -58,7 +61,16 @@ def write_json_atomic(path: Path, data) -> None:
     """Write JSON to a temp file, then rename it over the target, so a crash never leaves half a file."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    # On Windows a virus scanner or indexer can hold a just-written file for a moment, making the rename fail
+    # with PermissionError. Retry briefly before giving up.
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * 2 ** attempt)
 
 
 def sheet_dir(doc_id) -> Path:
@@ -189,6 +201,17 @@ def _display_dpi(width_pt: float, height_pt: float) -> float:
     return config.MAX_DISPLAY_PX * 72.0 / max(width_pt, height_pt)
 
 
+def _ocr_pdf_page(page):
+    """Scanned PDF page: render at CROP_DPI, OCR it, and scale boxes/rulings from pixels back to PDF points."""
+    pix = page.get_pixmap(dpi=config.CROP_DPI, colorspace=pymupdf.csGRAY)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    k = 72.0 / config.CROP_DPI
+    words = [{**w, "bbox": [_r(v * k) for v in w["bbox"]], "size": _r(w["size"] * k)} for w in ocr.ocr_image(img)]
+    grid = ocr.detect_grid_lines(img)
+    rulings = {key: [[_r(v * k) for v in line] for line in lines] for key, lines in grid.items()}
+    return words, rulings
+
+
 def _ingest_vector(path: Path, out: Path) -> list[dict]:
     sheets = []
     with pymupdf.open(path) as doc:
@@ -197,7 +220,9 @@ def _ingest_vector(path: Path, out: Path) -> list[dict]:
             is_scan = len(words) < SCAN_MIN_WORDS and bool(page.get_images())
             drawings = page.get_drawings()
             if is_scan:
-                words = []   # whatever stray text exists is unreliable; OCR (Phase 4) fills this in
+                words, rulings = _ocr_pdf_page(page)
+            else:
+                rulings = _rulings(drawings)
 
             pix = page.get_pixmap(dpi=_display_dpi(page.rect.width, page.rect.height))
             png = out / f"sheet_{i}.png"
@@ -215,7 +240,7 @@ def _ingest_vector(path: Path, out: Path) -> list[dict]:
                 "words": words,
                 "segments": group_segments(words),
                 "primitives": _primitives(drawings),
-                "rulings": _rulings(drawings),
+                "rulings": rulings,
             }
             write_json_atomic(out / f"sheet_{i}.json", sheet)
             sheets.append(sheet)
@@ -259,6 +284,7 @@ def _ingest_image(path: Path, out: Path) -> list[dict]:
             raise ValueError(f"cannot encode display PNG for {path.name}")
         png.write_bytes(enc.tobytes())
 
+        words = ocr.ocr_image(img)    # full resolution, not the display copy
         sheet = {
             "index": i,
             "width": w,
@@ -268,10 +294,10 @@ def _ingest_image(path: Path, out: Path) -> list[dict]:
             "image": png.name,
             "image_w": disp.shape[1],
             "image_h": disp.shape[0],
-            "words": [],          # filled by OCR (Phase 4)
-            "segments": [],
+            "words": words,
+            "segments": group_segments(words),
             "primitives": [],
-            "rulings": {"h": [], "v": []},
+            "rulings": ocr.detect_grid_lines(img),
         }
         write_json_atomic(out / f"sheet_{i}.json", sheet)
         sheets.append(sheet)
