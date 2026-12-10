@@ -121,6 +121,10 @@ class Correction(Base):
     document_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     entity_type: Mapped[str] = mapped_column(String(32))  # title_block|bom|callout
     entity_id: Mapped[int] = mapped_column(Integer)
+    # Natural key of the corrected row at the time of the edit (title-block field name, BOM item_no, or
+    # "<sheet_index>:<text>" for a callout). Row ids change when a document is reprocessed; this key lets the job
+    # re-apply the correction to the new row.
+    entity_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     field: Mapped[str] = mapped_column(String(64))
     old_value: Mapped[str | None] = mapped_column(Text, nullable=True)
     new_value: Mapped[str | None] = mapped_column(Text, nullable=True)

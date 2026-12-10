@@ -363,6 +363,11 @@ def _finish(raw, cols, sheet, reader):
     }
 
 
+def find_header_boxes(sheets) -> list:
+    """Just the BOM header cells [(sheet_index, bbox)]: cheap (no row walk, no OCR), for the title-block step."""
+    return [(sheet["index"], seg["bbox"]) for sheet in sheets for h in _find_headers(sheet) for seg in h["cols"].values()]
+
+
 def extract_bom(sheets, source_path=None) -> dict:
     """Find every BOM table on every sheet. source_path (the original file) enables cell re-reads on OCR sheets."""
     rows, tables, header_boxes = [], [], []
