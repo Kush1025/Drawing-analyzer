@@ -1,19 +1,50 @@
-"""FastAPI application entry point.
+"""FastAPI application: the REST API the frontend uses.
 
-On startup (the "lifespan") we create the data folders and database tables, put back any job that was still
-"running" when the process last stopped, and start the background worker thread (unless START_WORKER=0, which
-tests use to run jobs synchronously). On shutdown the worker is stopped.
+Startup ("lifespan"): create folders and tables, put back jobs left "running" by a crash, and start the background
+worker thread (unless START_WORKER=0, which tests use to run jobs synchronously). Shutdown stops the worker.
 
-The full API is added in Phase 8b.
+Endpoints, briefly:
+- Documents: upload (streamed to disk, SHA-256, a job is queued, 202 returned at once), list, get everything about
+  one document, its sheet images and original file, reprocess, delete.
+- Corrections: PATCH a title-block field, BOM row or callout; add a missing title field; delete a BOM row. Every
+  change writes append-only audit rows (who, when, what, old -> new, previous source, why) and the corrected row
+  becomes source=manual, confidence=1.0. Audit rows also keep the row's natural key so a reprocess can re-apply them.
+- Queries: audit trail, and BOM search across all documents (q, material, part_number, min_qty).
+- Anything else: the built frontend (frontend/dist) if it exists. Unknown /api/... paths always get a JSON 404.
 
-Run:  cd backend && uvicorn app.main:app --reload --port 8000
+Run:  cd backend && uvicorn app.main:app --reload --port 8000     (interactive docs: /docs)
 """
+import hashlib
+import json
+import re
+import shutil
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
 
 from app import config, jobs
-from app.db import init_db
+from app.db import get_db, init_db
+from app.models import BomItem, Callout, Correction, Document, Job, Sheet, TitleBlockField
+from app.pipeline import llm
+from app.pipeline.titleblock import LABELS
+
+FRONTEND_DIST = config.ROOT_DIR / "frontend" / "dist"
+CHUNK = 1024 * 1024
+KINDS = {".pdf": "pdf", ".svg": "svg", ".png": "image", ".jpg": "image", ".jpeg": "image", ".tif": "image",
+         ".tiff": "image", ".stl": "mesh", ".obj": "mesh", ".ply": "mesh"}
+EDITABLE = {
+    "title_block": (TitleBlockField, {"value"}),
+    "bom": (BomItem, {"item_no", "part_number", "name", "qty", "material"}),
+    "callout": (Callout, {"kind", "text", "nominal", "tol_plus", "tol_minus", "critical"}),
+}
+BUSY = ("queued", "running", "retry_wait")
 
 
 @asynccontextmanager
@@ -29,6 +60,333 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Engineering Drawing Analyzer", lifespan=lifespan)
 
 
+# ------------------------------------------------------------------------------------------------------------
+# Serializers (ORM row -> plain dict for JSON)
+# ------------------------------------------------------------------------------------------------------------
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def _trace(r) -> dict:
+    return {"id": r.id, "sheet_index": r.sheet_index, "bbox": r.bbox, "confidence": r.confidence, "source": r.source}
+
+
+def ser_title(f: TitleBlockField) -> dict:
+    return {**_trace(f), "field": f.field, "value": f.value, "needs_review": f.needs_review}
+
+
+def ser_bom(b: BomItem) -> dict:
+    return {**_trace(b), "item_no": b.item_no, "part_number": b.part_number, "name": b.name, "qty": b.qty,
+            "material": b.material, "parent_item_no": b.parent_item_no, "level": b.level,
+            "needs_review": b.needs_review}
+
+
+def ser_callout(c: Callout) -> dict:
+    return {**_trace(c), "kind": c.kind, "text": c.text, "nominal": c.nominal, "tol_plus": c.tol_plus,
+            "tol_minus": c.tol_minus, "critical": c.critical}
+
+
+def ser_sheet(s: Sheet) -> dict:
+    return {"index": s.index, "width": s.width, "height": s.height, "image_w": s.image_w, "image_h": s.image_h,
+            "text_source": s.text_source, "image_url": f"/api/documents/{s.document_id}/sheets/{s.index}/image"}
+
+
+def ser_job(j: Job | None) -> dict | None:
+    if j is None:
+        return None
+    return {"id": j.id, "kind": j.kind, "status": j.status, "current_step": j.current_step,
+            "checkpoints": j.checkpoints, "attempts": j.attempts, "next_run_at": _iso(j.next_run_at),
+            "error": j.error, "log": j.log, "created_at": _iso(j.created_at), "updated_at": _iso(j.updated_at)}
+
+
+def ser_correction(c: Correction) -> dict:
+    return {"id": c.id, "user": c.user, "created_at": _iso(c.created_at), "document_id": c.document_id,
+            "entity_type": c.entity_type, "entity_id": c.entity_id, "entity_key": c.entity_key, "field": c.field,
+            "old_value": c.old_value, "new_value": c.new_value, "previous_source": c.previous_source,
+            "reason": c.reason}
+
+
+def latest_job(db: Session, doc_id: int) -> Job | None:
+    return db.scalars(select(Job).where(Job.document_id == doc_id).order_by(Job.id.desc())).first()
+
+
+def ser_doc(d: Document, job: Job | None) -> dict:
+    return {"id": d.id, "filename": d.filename, "kind": d.kind, "part_group": d.part_group,
+            "revision_label": d.revision_label, "sha256": d.sha256, "status": d.status, "page_count": d.page_count,
+            "meta": d.meta, "created_at": _iso(d.created_at), "job": ser_job(job)}
+
+
+def get_doc_or_404(db: Session, doc_id: int) -> Document:
+    doc = db.get(Document, doc_id)
+    if doc is None:
+        raise HTTPException(404, f"document {doc_id} not found")
+    return doc
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Health
+# ------------------------------------------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    return {"ok": True, "ai": {"enabled": llm.enabled(), "provider": config.LLM_PROVIDER,
+                               "model": config.LLM_MODEL or None}}
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Documents
+# ------------------------------------------------------------------------------------------------------------
+def guess_group_and_rev(filename: str):
+    """'bracket_revA.pdf' -> ('bracket', 'A'); 'part.pdf' -> ('part', None)."""
+    stem = Path(filename).stem
+    m = re.match(r"(.+?)[_\- ]?rev[_\- ]?([A-Za-z0-9]{1,3})(?:[_\- ].*)?$", stem, re.IGNORECASE)
+    return (m.group(1), m.group(2).upper()) if m else (stem, None)
+
+
+@app.post("/api/documents", status_code=202)
+def upload(file: UploadFile = File(...), part_group: str | None = Form(None), revision_label: str | None = Form(None),
+           db: Session = Depends(get_db)):
+    name = Path(file.filename or "upload").name
+    kind = KINDS.get(Path(name).suffix.lower())
+    if kind is None:
+        raise HTTPException(400, f"unsupported file type '{Path(name).suffix}'. "
+                                 f"Supported: {', '.join(sorted(KINDS))}")
+    config.ensure_dirs()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)[-100:]
+    dest = config.UPLOAD_DIR / f"{uuid.uuid4().hex[:12]}_{safe}"
+    sha = hashlib.sha256()
+    size = 0
+    with open(dest, "wb") as out:                      # stream: never the whole file in memory
+        while chunk := file.file.read(CHUNK):
+            sha.update(chunk)
+            out.write(chunk)
+            size += len(chunk)
+    if size == 0:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "empty file")
+
+    group, rev = guess_group_and_rev(name)
+    doc = Document(filename=name, stored_path=str(dest), kind=kind, part_group=part_group or group,
+                   revision_label=revision_label or rev, sha256=sha.hexdigest(), status="queued",
+                   meta={"size_bytes": size})
+    db.add(doc)
+    db.commit()
+    job = jobs.enqueue(db, "extract", document_id=doc.id)
+    return ser_doc(doc, job)
+
+
+@app.get("/api/documents")
+def list_documents(db: Session = Depends(get_db)):
+    docs = db.scalars(select(Document).order_by(Document.id.desc())).all()
+    return [ser_doc(d, latest_job(db, d.id)) for d in docs]
+
+
+@app.get("/api/documents/{doc_id}")
+def get_document(doc_id: int, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    return {**ser_doc(d, latest_job(db, d.id)),
+            "sheets": [ser_sheet(s) for s in d.sheets],
+            "title_block": [ser_title(f) for f in sorted(d.title_block, key=lambda f: list(LABELS).index(f.field)
+                                                         if f.field in LABELS else 99)],
+            "bom": [ser_bom(b) for b in sorted(d.bom_items, key=lambda b: b.id)],
+            "callouts": [ser_callout(c) for c in sorted(d.callouts, key=lambda c: (c.sheet_index, c.id))]}
+
+
+@app.get("/api/documents/{doc_id}/sheets/{index}/image")
+def sheet_image(doc_id: int, index: int, db: Session = Depends(get_db)):
+    sheet = db.scalar(select(Sheet).where(Sheet.document_id == doc_id, Sheet.index == index))
+    if sheet is None or not sheet.image_path or not Path(sheet.image_path).exists():
+        raise HTTPException(404, "sheet image not found")
+    return FileResponse(sheet.image_path, media_type="image/png")
+
+
+@app.get("/api/documents/{doc_id}/file")
+def original_file(doc_id: int, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    if not Path(d.stored_path).exists():
+        raise HTTPException(404, "original file is missing")
+    return FileResponse(d.stored_path, filename=d.filename)
+
+
+@app.post("/api/documents/{doc_id}/reprocess", status_code=202)
+def reprocess(doc_id: int, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    job = latest_job(db, doc_id)
+    if job and job.status in BUSY:
+        raise HTTPException(409, f"document is already being processed (job {job.id} is {job.status})")
+    d.status = "queued"
+    db.commit()
+    return ser_doc(d, jobs.enqueue(db, "extract", document_id=doc_id))
+
+
+@app.delete("/api/documents/{doc_id}")
+def delete_document(doc_id: int, db: Session = Depends(get_db)):
+    d = get_doc_or_404(db, doc_id)
+    job = latest_job(db, doc_id)
+    if job and job.status == "running":
+        raise HTTPException(409, "document is being processed right now; try again in a moment")
+    job_ids = db.scalars(select(Job.id).where(Job.document_id == doc_id)).all()
+    stored = Path(d.stored_path)
+    db.delete(d)                      # sheets, extracted rows and jobs go with it; corrections have no FK and stay
+    db.commit()
+    stored.unlink(missing_ok=True)
+    shutil.rmtree(config.RENDER_DIR / str(doc_id), ignore_errors=True)
+    for jid in job_ids:
+        shutil.rmtree(config.WORK_DIR / f"job_{jid}", ignore_errors=True)
+    return {"deleted": doc_id}
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Corrections (append-only audit trail)
+# ------------------------------------------------------------------------------------------------------------
+class PatchBody(BaseModel):
+    changes: dict[str, Any]
+    user: str = "anonymous"
+    reason: str | None = None
+
+
+class AddFieldBody(BaseModel):
+    field: str
+    value: str
+    user: str = "anonymous"
+    reason: str | None = None
+
+
+def entity_key(entity: str, row) -> str:
+    """The row's natural key (stable across reprocessing), stored on each audit row."""
+    if entity == "title_block":
+        return row.field
+    if entity == "bom":
+        return row.item_no
+    return f"{row.sheet_index}:{row.text}"
+
+
+def _text(v):
+    return None if v is None else str(v)
+
+
+@app.patch("/api/{entity}/{row_id}")
+def correct(entity: str, row_id: int, body: PatchBody, db: Session = Depends(get_db)):
+    if entity not in EDITABLE:
+        raise HTTPException(404, "Not Found")
+    model, allowed = EDITABLE[entity]
+    row = db.get(model, row_id)
+    if row is None:
+        raise HTTPException(404, f"{entity} row {row_id} not found")
+    bad = sorted(set(body.changes) - allowed)
+    if bad:
+        raise HTTPException(422, f"field(s) {bad} cannot be edited on {entity}; allowed: {sorted(allowed)}")
+    if not body.changes:
+        raise HTTPException(422, "no changes given")
+
+    previous_source = row.source
+    written = []
+    for field, value in body.changes.items():
+        try:
+            new = jobs.coerce_value(model, field, _text(value))
+        except (TypeError, ValueError):
+            raise HTTPException(422, f"invalid value for {field}: {value!r}")
+        old = getattr(row, field)
+        if new == old:
+            continue
+        audit = Correction(user=body.user, document_id=row.document_id, entity_type=entity, entity_id=row.id,
+                           entity_key=entity_key(entity, row), field=field, old_value=_text(old),
+                           new_value=_text(new), previous_source=previous_source, reason=body.reason)
+        db.add(audit)
+        setattr(row, field, new)
+        if entity == "bom" and field == "item_no":
+            row.parent_item_no = new.rsplit(".", 1)[0] if new and "." in new else None
+            row.level = new.count(".") if new else 0
+        written.append(audit)
+    if written:
+        row.source, row.confidence = "manual", 1.0
+        if hasattr(row, "needs_review"):
+            row.needs_review = False
+    db.commit()
+    ser = {"title_block": ser_title, "bom": ser_bom, "callout": ser_callout}[entity]
+    return {"row": ser(row), "corrections": [ser_correction(c) for c in written]}
+
+
+@app.post("/api/documents/{doc_id}/title_block", status_code=201)
+def add_title_field(doc_id: int, body: AddFieldBody, db: Session = Depends(get_db)):
+    get_doc_or_404(db, doc_id)
+    if body.field not in LABELS:
+        raise HTTPException(422, f"unknown title-block field '{body.field}'; known: {list(LABELS)}")
+    row = db.scalar(select(TitleBlockField).where(TitleBlockField.document_id == doc_id,
+                                                  TitleBlockField.field == body.field))
+    if row is not None and row.value not in (None, ""):
+        raise HTTPException(409, f"'{body.field}' already has a value; use PATCH /api/title_block/{row.id}")
+    previous_source = row.source if row else None
+    if row is None:
+        row = TitleBlockField(document_id=doc_id, field=body.field, sheet_index=0, bbox=None)
+        db.add(row)
+        db.flush()
+    row.value, row.source, row.confidence, row.needs_review = body.value, "manual", 1.0, False
+    audit = Correction(user=body.user, document_id=doc_id, entity_type="title_block", entity_id=row.id,
+                       entity_key=body.field, field="value", old_value=None, new_value=body.value,
+                       previous_source=previous_source, reason=body.reason)
+    db.add(audit)
+    db.commit()
+    return {"row": ser_title(row), "corrections": [ser_correction(audit)]}
+
+
+@app.delete("/api/bom/{row_id}")
+def delete_bom_row(row_id: int, user: str = "anonymous", reason: str | None = None, db: Session = Depends(get_db)):
+    row = db.get(BomItem, row_id)
+    if row is None:
+        raise HTTPException(404, f"bom row {row_id} not found")
+    audit = Correction(user=user, document_id=row.document_id, entity_type="bom", entity_id=row.id,
+                       entity_key=row.item_no, field=jobs.DELETED, old_value=json.dumps(ser_bom(row)),
+                       new_value=None, previous_source=row.source, reason=reason)
+    db.add(audit)
+    db.delete(row)
+    db.commit()
+    return {"deleted": row_id, "corrections": [ser_correction(audit)]}
+
+
+@app.get("/api/corrections")
+def list_corrections(document_id: int | None = None, db: Session = Depends(get_db)):
+    q = select(Correction).order_by(Correction.created_at.desc(), Correction.id.desc())
+    if document_id is not None:
+        q = q.where(Correction.document_id == document_id)
+    return [ser_correction(c) for c in db.scalars(q).all()]
+
+
+# ------------------------------------------------------------------------------------------------------------
+# BOM query across documents
+# ------------------------------------------------------------------------------------------------------------
+@app.get("/api/bom")
+def query_bom(q: str | None = None, material: str | None = None, part_number: str | None = None,
+              min_qty: float | None = None, document_id: int | None = None, db: Session = Depends(get_db)):
+    stmt = select(BomItem, Document).join(Document, BomItem.document_id == Document.id)
+    if q:
+        like = f"%{q}%"
+        stmt = stmt.where(or_(BomItem.name.ilike(like), BomItem.part_number.ilike(like),
+                              BomItem.material.ilike(like), BomItem.item_no.ilike(like)))
+    if material:
+        stmt = stmt.where(BomItem.material.ilike(f"%{material}%"))
+    if part_number:
+        stmt = stmt.where(BomItem.part_number.ilike(f"%{part_number}%"))
+    if min_qty is not None:
+        stmt = stmt.where(BomItem.qty >= min_qty)
+    if document_id is not None:
+        stmt = stmt.where(BomItem.document_id == document_id)
+    rows = db.execute(stmt.order_by(Document.id, BomItem.id).limit(500)).all()
+    return [{**ser_bom(b), "document_id": d.id, "filename": d.filename, "part_group": d.part_group,
+             "revision_label": d.revision_label} for b, d in rows]
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Frontend (registered last, so every /api route above wins)
+# ------------------------------------------------------------------------------------------------------------
+@app.get("/{path:path}", include_in_schema=False)
+def frontend(path: str):
+    if path == "api" or path.startswith("api/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)   # never index.html for API paths
+    dist = Path(FRONTEND_DIST)
+    if dist.is_dir():
+        target = (dist / path).resolve()
+        if path and target.is_file() and dist.resolve() in target.parents:
+            return FileResponse(target)
+        if (dist / "index.html").exists():
+            return FileResponse(dist / "index.html")
+    return JSONResponse({"detail": "Not Found"}, status_code=404)

@@ -24,7 +24,8 @@ workers race for the same job, only one sees rowcount == 1. On startup, jobs sti
 died mid-job) are put back to ``queued``; their checkpoints make them resume where they stopped.
 
 Corrections survive reprocessing: ``persist`` replaces the document's extracted rows, then replays the document's
-manual corrections (matched by ``entity_key``, e.g. the BOM item number) onto the new rows.
+manual corrections (matched by ``entity_key``, e.g. the BOM item number) onto the new rows, including deleted BOM
+rows and title fields that were added by hand.
 
 Run a worker on its own:  python -m app.jobs
 """
@@ -260,6 +261,7 @@ STEP_FUNCS = {"ingest": step_ingest, "title_block": step_title_block, "bom": ste
 # Re-applying manual corrections after reprocessing
 # ------------------------------------------------------------------------------------------------------------
 ENTITY_MODELS = {"title_block": TitleBlockField, "bom": BomItem, "callout": Callout}
+DELETED = "__deleted__"        # Correction.field value that records a deleted row
 
 
 def _find_row(db, doc_id, entity_type, key):
@@ -275,7 +277,7 @@ def _find_row(db, doc_id, entity_type, key):
     return None
 
 
-def _coerce(model, field, text):
+def coerce_value(model, field, text):
     """Correction values are stored as text; convert to the column's type."""
     kind = getattr(model, field).type.python_type
     if text is None or text == "":
@@ -294,11 +296,19 @@ def reapply_corrections(db, doc_id: int):
                              .order_by(Correction.created_at, Correction.id)).all()
     for c in corrections:
         row = _find_row(db, doc_id, c.entity_type, c.entity_key) if c.entity_key else None
+        if c.field == DELETED and row is not None:          # an audited row deletion: delete it again
+            db.delete(row)
+            db.flush()
+            applied += 1
+            continue
+        if row is None and c.entity_type == "title_block" and c.field == "value" and c.entity_key:
+            row = TitleBlockField(document_id=doc_id, field=c.entity_key, sheet_index=0, bbox=None)
+            db.add(row)                                     # a title field a human added by hand
         if row is None or not hasattr(type(row), c.field):
             skipped += 1
             continue
         model = type(row)
-        setattr(row, c.field, _coerce(model, c.field, c.new_value))
+        setattr(row, c.field, coerce_value(model, c.field, c.new_value))
         if model is BomItem and c.field == "item_no":
             row.parent_item_no = row.item_no.rsplit(".", 1)[0] if "." in row.item_no else None
             row.level = row.item_no.count(".")
