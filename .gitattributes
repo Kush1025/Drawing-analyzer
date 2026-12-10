@@ -1,0 +1,8 @@
+# Never convert line endings in these files: a PDF stores byte offsets, so changing LF to CRLF corrupts it.
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.tif binary
+*.tiff binary
+*.stl binary
