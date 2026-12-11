@@ -14,18 +14,25 @@ Endpoints, briefly:
   plain-English summary). Deleting a document also deletes the diffs that use it.
 - Anything else: the built frontend (frontend/dist) if it exists. Unknown /api/... paths always get a JSON 404.
 
+Public demo (DEMO_MODE=1, see app/demo.py): the sample documents are seeded (normally already at image build time)
+and can't be deleted (403); uploads are limited in size (413, MAX_UPLOAD_MB) and per client IP (429,
+UPLOAD_RATE_PER_HOUR); /api/health reports demo=true so the frontend shows its banner.
+
 Run:  cd backend && uvicorn app.main:app --reload --port 8000     (interactive docs: /docs)
 """
 import hashlib
 import json
 import re
 import shutil
+import threading
+import time
 import uuid
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import delete, or_, select
@@ -55,6 +62,9 @@ async def lifespan(_app: FastAPI):
     jobs.recover_stale()
     if config.START_WORKER:
         jobs.start_worker()
+    if config.DEMO_MODE:
+        from app import demo
+        demo.start_seeding()          # a no-op on an image whose samples were processed at build time
     yield
     jobs.stop_worker()
 
@@ -115,7 +125,12 @@ def latest_job(db: Session, doc_id: int) -> Job | None:
 def ser_doc(d: Document, job: Job | None) -> dict:
     return {"id": d.id, "filename": d.filename, "kind": d.kind, "part_group": d.part_group,
             "revision_label": d.revision_label, "sha256": d.sha256, "status": d.status, "page_count": d.page_count,
-            "meta": d.meta, "created_at": _iso(d.created_at), "job": ser_job(job)}
+            "meta": d.meta, "created_at": _iso(d.created_at), "job": ser_job(job), "seeded": is_seeded(d)}
+
+
+def is_seeded(d: Document) -> bool:
+    """Created by the demo seeder (app/demo.py), not uploaded by a visitor."""
+    return bool((d.meta or {}).get("seeded"))
 
 
 def get_doc_or_404(db: Session, doc_id: int) -> Document:
@@ -130,8 +145,9 @@ def get_doc_or_404(db: Session, doc_id: int) -> Document:
 # ------------------------------------------------------------------------------------------------------------
 @app.get("/api/health")
 def health():
-    return {"ok": True, "ai": {"enabled": llm.enabled(), "provider": config.LLM_PROVIDER,
-                               "model": config.LLM_MODEL or None}}
+    return {"ok": True, "demo": config.DEMO_MODE,
+            "ai": {"enabled": llm.enabled(), "provider": config.LLM_PROVIDER, "model": config.LLM_MODEL or None,
+                   "cache_only": config.LLM_CACHE_ONLY}}
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -144,10 +160,15 @@ def guess_group_and_rev(filename: str):
     return (m.group(1), m.group(2).upper()) if m else (stem, None)
 
 
-@app.post("/api/documents", status_code=202)
-def upload(file: UploadFile = File(...), part_group: str | None = Form(None), revision_label: str | None = Form(None),
-           db: Session = Depends(get_db)):
-    name = Path(file.filename or "upload").name
+def upload_limit_bytes() -> int | None:
+    """Max upload size: only enforced in the public demo."""
+    return config.MAX_UPLOAD_MB * 1024 * 1024 if config.DEMO_MODE else None
+
+
+def create_document(db: Session, stream, filename: str, part_group=None, revision_label=None,
+                    meta=None, max_bytes=None) -> tuple[Document, Job]:
+    """Store an uploaded file and queue its extraction job. Used by the upload endpoint and the demo seeder."""
+    name = Path(filename or "upload").name
     kind = KINDS.get(Path(name).suffix.lower())
     if kind is None:
         raise HTTPException(400, f"unsupported file type '{Path(name).suffix}'. "
@@ -158,10 +179,15 @@ def upload(file: UploadFile = File(...), part_group: str | None = Form(None), re
     sha = hashlib.sha256()
     size = 0
     with open(dest, "wb") as out:                      # stream: never the whole file in memory
-        while chunk := file.file.read(CHUNK):
+        while chunk := stream.read(CHUNK):
+            size += len(chunk)
+            if max_bytes is not None and size > max_bytes:
+                break
             sha.update(chunk)
             out.write(chunk)
-            size += len(chunk)
+    if max_bytes is not None and size > max_bytes:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(413, f"file is larger than {max_bytes // (1024 * 1024)} MB (the demo's upload limit)")
     if size == 0:
         dest.unlink(missing_ok=True)
         raise HTTPException(400, "empty file")
@@ -169,10 +195,52 @@ def upload(file: UploadFile = File(...), part_group: str | None = Form(None), re
     group, rev = guess_group_and_rev(name)
     doc = Document(filename=name, stored_path=str(dest), kind=kind, part_group=part_group or group,
                    revision_label=revision_label or rev, sha256=sha.hexdigest(), status="queued",
-                   meta={"size_bytes": size})
+                   meta={"size_bytes": size, **(meta or {})})
     db.add(doc)
     db.commit()
-    job = jobs.enqueue(db, "extract", document_id=doc.id)
+    return doc, jobs.enqueue(db, "extract", document_id=doc.id)
+
+
+class UploadRateLimiter:
+    """In-memory sliding window: at most `limit` uploads per client IP per hour (public demo only)."""
+
+    def __init__(self):
+        self.hits = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def check(self, ip: str, limit: int, window: float = 3600.0) -> None:
+        now = time.monotonic()
+        with self.lock:
+            q = self.hits[ip]
+            while q and now - q[0] >= window:
+                q.popleft()
+            if len(q) >= limit:
+                wait = int(window - (now - q[0])) + 1
+                raise HTTPException(429, f"upload limit reached ({limit} per hour); try again in {wait // 60 + 1} min",
+                                    headers={"Retry-After": str(wait)})
+            q.append(now)
+
+
+upload_limiter = UploadRateLimiter()
+
+
+def client_ip(request: Request) -> str:
+    """The visitor's IP: the first X-Forwarded-For entry (set by Render's proxy), else the socket address.
+    A client can forge that header, so this limit is a speed bump for a demo, not a security boundary."""
+    fwd = request.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+
+
+@app.post("/api/documents", status_code=202)
+def upload(request: Request, file: UploadFile = File(...), part_group: str | None = Form(None),
+           revision_label: str | None = Form(None), db: Session = Depends(get_db)):
+    max_bytes = upload_limit_bytes()
+    if max_bytes is not None:
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > max_bytes + 64 * 1024:   # + room for the multipart envelope
+            raise HTTPException(413, f"file is larger than {config.MAX_UPLOAD_MB} MB (the demo's upload limit)")
+        upload_limiter.check(client_ip(request), config.UPLOAD_RATE_PER_HOUR)
+    doc, job = create_document(db, file.file, file.filename, part_group, revision_label, max_bytes=max_bytes)
     return ser_doc(doc, job)
 
 
@@ -223,6 +291,9 @@ def reprocess(doc_id: int, db: Session = Depends(get_db)):
 @app.delete("/api/documents/{doc_id}")
 def delete_document(doc_id: int, db: Session = Depends(get_db)):
     d = get_doc_or_404(db, doc_id)
+    if config.DEMO_MODE and is_seeded(d):
+        raise HTTPException(403, "this is one of the demo's sample documents and can't be deleted; "
+                                 "upload your own file to try deleting")
     diff_ids = db.scalars(select(Diff.id).where(or_(Diff.doc_a_id == doc_id, Diff.doc_b_id == doc_id))).all()
     jobs_q = select(Job).where(or_(Job.document_id == doc_id, Job.diff_id.in_(diff_ids)))
     all_jobs = db.scalars(jobs_q).all()
@@ -273,10 +344,16 @@ def create_diff(body: DiffBody, db: Session = Depends(get_db)):
             raise HTTPException(409, f"document {d.id} ({d.filename}) is not processed yet (status {d.status})")
     if (a.kind == "mesh") != (b.kind == "mesh"):
         raise HTTPException(422, "a 3D mesh can only be compared with another mesh, a drawing with a drawing")
+    df, job = start_diff(db, a, b)
+    return ser_diff(df, job, full=False)
+
+
+def start_diff(db: Session, a: Document, b: Document) -> tuple[Diff, Job]:
+    """Create a Rev A -> Rev B diff and queue its job. Used by POST /api/diffs and the demo seeder."""
     df = Diff(doc_a_id=a.id, doc_b_id=b.id, status="queued")
     db.add(df)
     db.commit()
-    return ser_diff(df, jobs.enqueue(db, "diff", diff_id=df.id), full=False)
+    return df, jobs.enqueue(db, "diff", diff_id=df.id)
 
 
 @app.get("/api/diffs")

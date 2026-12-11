@@ -84,6 +84,11 @@ input {
 .pill-bad { background: #9c2b10; color: #fff; }
 
 .app-main { flex: 1; min-height: 0; }
+.demo-banner {
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+  padding: 6px 20px; background: #fff8e6; border-bottom: 1px solid #ffe3a3; color: #7a4b00; font-size: 13px;
+}
+.demo-banner button { border-color: transparent; background: transparent; color: inherit; }
 .page { padding: 16px 20px; }
 
 /* ---------------------------------------------------------------- library */

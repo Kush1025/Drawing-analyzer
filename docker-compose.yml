@@ -2,7 +2,10 @@
 # Settings come from .env (copy .env.example) when it exists; every one has a default, so .env is optional.
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        DEMO_SEED: "0"     # local Docker starts empty; the demo image (render.yaml) is pre-seeded
     image: drawing-analyzer
     ports:
       - "8000:8000"

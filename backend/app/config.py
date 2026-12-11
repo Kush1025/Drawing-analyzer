@@ -43,6 +43,15 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "")
 LLM_RPM = _int("LLM_RPM", 10)                 # requests per minute (token bucket)
 LLM_MAX_RETRIES = _int("LLM_MAX_RETRIES", 4)
+LLM_CACHE_ONLY = _bool("LLM_CACHE_ONLY", False)  # answer only from the disk cache, never the network (no key needed)
+
+# --- public demo (see app/demo.py); everything here is off unless DEMO_MODE=1 -----------------------------
+DEMO_MODE = _bool("DEMO_MODE", False)          # seed samples, protect them, limit uploads, show the demo banner
+DEMO_INCLUDE_SCANS = _bool("DEMO_INCLUDE_SCANS", False)  # also seed the (slow to OCR) scanned samples
+DEMO_ALLOW_LLM = _bool("DEMO_ALLOW_LLM", False)  # let a demo call a real LLM (otherwise only cache replays)
+MAX_UPLOAD_MB = _int("MAX_UPLOAD_MB", 15)      # demo mode: bigger uploads get 413
+UPLOAD_RATE_PER_HOUR = _int("UPLOAD_RATE_PER_HOUR", 10)  # demo mode: uploads per client IP per hour (429 above)
+SAMPLES_DIR = Path(os.getenv("SAMPLES_DIR", str(ROOT_DIR / "samples"))).resolve()
 
 # --- jobs ----------------------------------------------------------------------
 JOB_MAX_ATTEMPTS = _int("JOB_MAX_ATTEMPTS", 6)

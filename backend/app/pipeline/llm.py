@@ -3,10 +3,16 @@
 Design rules (CLAUDE.md):
 - Used ONLY for missing / low-confidence fields, and only ever sent a small high-DPI crop, never a whole sheet.
 - The app works fully without it: ``enabled()`` is False unless LLM_PROVIDER, LLM_API_KEY and LLM_MODEL are set.
+- Cache-only mode (LLM_CACHE_ONLY=1): answers come only from the disk cache and the network is never used, so no
+  key is needed. A question that isn't cached raises ``LLMUnavailable`` and the field stays "needs review". The
+  public demo uses this to replay real answers recorded earlier, without a key on the server.
+- In the public demo (DEMO_MODE=1) a real LLM is never called unless DEMO_ALLOW_LLM=1, so visitors can't spend the
+  owner's quota; cache-only replays are allowed.
 
 Every call goes through the same layers, in this order:
-1. Disk cache: the key is a SHA-256 of provider, model, prompt and image. The same question twice costs nothing
-   (this also makes a retried job cheap: answers it already got come from the cache).
+1. Disk cache: the key is a SHA-256 of provider, model, prompt and the image's *decoded pixels* (not the PNG
+   bytes, so a different PNG encoder, e.g. another OpenCV version, still finds the same entry). The same question
+   twice costs nothing (this also makes a retried job cheap: answers it already got come from the cache).
 2. Token bucket: at most LLM_RPM requests per minute across all threads. If the next free slot is more than
    ~10 s away we don't block the worker: we raise ``RateLimited`` and the job runner reschedules the job.
 3. HTTP with retries: on 429, 5xx or a network error we retry up to LLM_MAX_RETRIES times, waiting for the
@@ -31,7 +37,9 @@ import threading
 import time
 from pathlib import Path
 
+import cv2
 import httpx
+import numpy as np
 
 from app import config
 
@@ -117,12 +125,24 @@ def _parse_json(text: str) -> dict:
     return data
 
 
+def cache_key(provider: str, model: str, prompt: str, png: bytes) -> str:
+    """SHA-256 of provider, model, prompt and the image's decoded pixels (shape, dtype and raw values)."""
+    h = hashlib.sha256(f"{provider}|{model}|{prompt}|".encode())
+    img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_UNCHANGED) if png else None
+    if img is None:                    # not a decodable image: fall back to the raw bytes
+        h.update(b"raw|" + png)
+    else:
+        h.update(f"{img.shape}|{img.dtype}|".encode() + np.ascontiguousarray(img).tobytes())
+    return h.hexdigest()
+
+
 class LLMClient:
     def __init__(self, provider, api_key, model, rpm=10, max_retries=4, cache_dir=None, transport=None,
-                 sleep=time.sleep, bucket=None):
+                 sleep=time.sleep, bucket=None, cache_only=False):
         if provider not in PROVIDERS:
             raise ValueError(f"unknown LLM provider {provider!r}")
         self.provider, self.api_key, self.model = provider, api_key, model
+        self.cache_only = cache_only
         self.max_retries = max_retries
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.sleep = sleep
@@ -186,10 +206,12 @@ class LLMClient:
 
     # -- one cached call ------------------------------------------------------------------------------------
     def ask(self, prompt: str, png: bytes) -> dict:
-        key = hashlib.sha256(f"{self.provider}|{self.model}|{prompt}|".encode() + png).hexdigest()
+        key = cache_key(self.provider, self.model, prompt, png)
         cached = self.cache_dir / f"{key}.json" if self.cache_dir else None
         if cached and cached.exists():
             return json.loads(cached.read_text(encoding="utf-8"))
+        if self.cache_only:
+            raise LLMUnavailable("cache-only mode: no cached answer for this crop")
         self.bucket.acquire()
         url, headers, payload = self._request(prompt, png)
         result = _parse_json(self._reply_text(self._post(url, headers, payload)))
@@ -227,7 +249,11 @@ _client_lock = threading.Lock()
 
 
 def enabled() -> bool:
-    return config.LLM_PROVIDER in PROVIDERS and bool(config.LLM_API_KEY) and bool(config.LLM_MODEL)
+    configured = config.LLM_PROVIDER in PROVIDERS and bool(config.LLM_MODEL) and \
+        (bool(config.LLM_API_KEY) or config.LLM_CACHE_ONLY)
+    if config.DEMO_MODE and not (config.DEMO_ALLOW_LLM or config.LLM_CACHE_ONLY):
+        return False                   # public demo: never spend the owner's quota
+    return configured
 
 
 def get_client() -> LLMClient:
@@ -238,5 +264,6 @@ def get_client() -> LLMClient:
             if not enabled():
                 raise LLMUnavailable("no LLM configured (set LLM_PROVIDER, LLM_API_KEY and LLM_MODEL)")
             _client = LLMClient(config.LLM_PROVIDER, config.LLM_API_KEY, config.LLM_MODEL, rpm=config.LLM_RPM,
-                                max_retries=config.LLM_MAX_RETRIES, cache_dir=config.LLM_CACHE_DIR)
+                                max_retries=config.LLM_MAX_RETRIES, cache_dir=config.LLM_CACHE_DIR,
+                                cache_only=config.LLM_CACHE_ONLY)
         return _client

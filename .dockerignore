@@ -1,8 +1,9 @@
-# Keep the build context small: only backend/ and frontend/ sources are needed.
+# Keep the build context small: backend/, frontend/ sources and samples/ (seeded into the demo image).
 .git
 .github
 data
-samples
+samples/.venv-fetch
+samples/__pycache__
 **/.venv
 **/.venv-fetch
 **/__pycache__

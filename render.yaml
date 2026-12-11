@@ -1,0 +1,23 @@
+# Render Blueprint: the free public demo. Dashboard → New → Blueprint → pick this repo.
+# The Docker image already contains every sample processed (see the Dockerfile's build-time seed), so the service
+# shows ready results on every wake even though the free tier wipes the disk when it sleeps.
+services:
+  - type: web
+    name: drawing-analyzer-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DEMO_MODE            # banner, samples can't be deleted, upload size + rate limits
+        value: "1"
+      - key: LLM_PROVIDER         # no live AI on the server; see samples/llm_cache_seed/README.md for replays
+        value: none
+      - key: MAX_UPLOAD_MB
+        value: "15"
+      - key: UPLOAD_RATE_PER_HOUR
+        value: "10"
+      # No low-memory overrides needed: processing every sample peaked at ~255 MB (Python + Tesseract), well
+      # under the free tier's 512 MB. If visitor uploads ever run out of memory, add e.g. DISPLAY_DPI=80,
+      # MAX_DISPLAY_PX=3000, OCR_TILE_PX=1200 here (local defaults stay unchanged).

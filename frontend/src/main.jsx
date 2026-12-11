@@ -6,6 +6,7 @@
  *
  * The header shows whether the optional AI fallback is configured (from /api/health) and a "your name" field;
  * that name is stored in localStorage and recorded on every correction in the audit trail.
+ * On the public demo (health.demo) a dismissible banner explains the demo's limits.
  */
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -33,14 +34,17 @@ function useRoute() {
   return route;
 }
 
-function AiPill() {
-  const [health, setHealth] = useState(null);
-  useEffect(() => {
-    api.health().then(setHealth).catch(() => setHealth({ ok: false }));
-  }, []);
+function AiPill({ health }) {
   if (!health) return null;
   if (!health.ok) return <span className="pill pill-bad">API offline</span>;
   const ai = health.ai || {};
+  if (ai.enabled && ai.cache_only) {
+    return (
+      <span className="pill pill-good" title="Answers recorded from a real LLM call are replayed from a cache; nothing is sent">
+        AI: {ai.provider} · cached replay
+      </span>
+    );
+  }
   return ai.enabled ? (
     <span className="pill pill-good" title="Missing / low-confidence fields are sent to the LLM as crops">
       AI: {ai.provider}
@@ -50,6 +54,28 @@ function AiPill() {
     <span className="pill" title="No LLM configured: low-confidence fields are marked 'needs review'">
       AI: off
     </span>
+  );
+}
+
+const BANNER_KEY = "drawing-analyzer.demo-banner-closed";
+
+function DemoBanner() {
+  const [closed, setClosed] = useState(() => sessionStorage.getItem(BANNER_KEY) === "1");
+  if (closed) return null;
+  return (
+    <div className="demo-banner" role="status">
+      <span>Public demo: data resets when the server sleeps. First load may take ~1 minute.</span>
+      <button
+        className="icon"
+        aria-label="Dismiss"
+        onClick={() => {
+          sessionStorage.setItem(BANNER_KEY, "1");
+          setClosed(true);
+        }}
+      >
+        ✕
+      </button>
+    </div>
   );
 }
 
@@ -73,6 +99,10 @@ function UserField() {
 function App() {
   const { parts, query } = useRoute();
   const [section, id] = parts;
+  const [health, setHealth] = useState(null);
+  useEffect(() => {
+    api.health().then(setHealth).catch(() => setHealth({ ok: false }));
+  }, []);
   let page;
   if (section === "doc" && id) page = <DocumentView key={id} docId={Number(id)} query={query} />;
   else if (section === "diff" && id) page = <DiffView key={id} diffId={Number(id)} />;
@@ -95,10 +125,11 @@ function App() {
           {nav("#/bom", "BOM search", section === "bom")}
         </nav>
         <div className="header-right">
-          <AiPill />
+          <AiPill health={health} />
           <UserField />
         </div>
       </header>
+      {health && health.demo && <DemoBanner />}
       <main className="app-main">{page}</main>
     </div>
   );

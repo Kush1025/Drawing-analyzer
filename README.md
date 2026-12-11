@@ -18,6 +18,38 @@ engineers correct anything with a full audit trail, and compares two revisions.
 
 How it works and why: **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
+## Live demo
+
+**https://&lt;your-service&gt;.onrender.com** *(placeholder: replace it with your Render URL after deploying)*
+
+**Click these first:**
+1. **Library → Comparisons → `bracket_revA.pdf → bracket_revB.pdf`** (already computed). It shows the critical fit change `H7 → H8`, BOM item 3 qty 4 → 6, the new slot in green (Overlay
+   mode) and holes 2 and 4 moved in blue.
+2. **`bracket_revA_scan.png`:** the same drawing as a 200 DPI scan, read by OCR. Uncertain values are marked for
+   review.
+3. **Correct a value:** type your name in the header, click any value, save with a reason, then open the
+   **Audit** tab.
+4. **The 3D block diff:** Rev B inside a ghost of Rev A, with boxes on the added material.
+
+**Honest limits of the free demo:**
+- **Cold start:** the free server sleeps after 15 minutes without visitors. The first request then takes about
+  a minute while it wakes.
+- **Nothing is reprocessed after a wake.** All samples, scans included, and their diffs were processed when the
+  Docker image was built (`python -m app.demo --build`), so they are ready the moment the server is up.
+- **Your changes don't last:** uploads, corrections and new comparisons are wiped whenever the server sleeps or
+  redeploys.
+- **Your own uploads are slow** on 0.1 CPU. A vector PDF takes seconds, but a scan needs OCR: about 20 s on a
+  laptop, so expect several minutes there.
+- **Limits:** uploads up to 15 MB and 10 per hour per visitor. The sample documents can't be deleted (your own
+  uploads can).
+- **AI:** off. No key is stored on the server, and visitor uploads never reach an LLM. Once real answers are
+  recorded in `samples/llm_cache_seed/`, the demo replays them; this line will then read: "AI results replayed
+  from a cached real Gemini call made on <date>." See
+  [samples/llm_cache_seed/README.md](samples/llm_cache_seed/README.md).
+
+**Deploy your own:** `render.yaml` is a Render Blueprint (free web service, Docker). In the Render dashboard
+choose **New → Blueprint** and pick this repository.
+
 ## Install (Windows)
 
 You need **Python 3.11+**, **Node 18+** and **Tesseract 5**.
@@ -173,6 +205,10 @@ Every setting is an environment variable with a default; see `backend/app/config
 | `LLM_MAX_RETRIES` | 4 | Retries on 429/5xx before pausing the job |
 | `JOB_MAX_ATTEMPTS` | 6 | Real errors allowed before a job fails |
 | `START_WORKER` | 1 | Start the worker thread inside the API process |
+| `LLM_CACHE_ONLY` | 0 | Answer only from recorded answers in `data/llm_cache`, never the network (no key needed) |
+| `DEMO_MODE` | 0 | Public demo: banner, samples can't be deleted, upload limits, no live LLM unless allowed |
+| `DEMO_INCLUDE_SCANS` / `DEMO_ALLOW_LLM` | 0 / 0 | Demo: also seed the scans / allow a real LLM |
+| `MAX_UPLOAD_MB` / `UPLOAD_RATE_PER_HOUR` | 15 / 10 | Demo only: upload size (413) and uploads per IP per hour (429) |
 
 ## Project map
 
@@ -184,6 +220,7 @@ backend/
     models.py        Document, Sheet, TitleBlockField, BomItem, Callout, Job, Diff, Correction
     jobs.py          checkpointed job runner, worker thread, step functions (incl. ai_assist)
     main.py          FastAPI: upload, documents, corrections, BOM query, diffs, frontend serving
+    demo.py          public demo: seeds the samples + diffs (at image build time), idempotent
     pipeline/
       textutils.py   word/phrase format, normalised bboxes
       ingest.py      vector text/paths (PyMuPDF), image pages, display PNGs, high-DPI crops
@@ -207,7 +244,7 @@ samples/
   generate_samples.py   synthetic Rev A/B pairs + expected.json (ground truth)
   fetch_floorplancad.py real FloorPlanCAD drawings + edited Rev B
   floorplancad/         the 3 real pairs, their expected.json and licence notes
-Dockerfile  docker-compose.yml  .env.example  .github/workflows/ci.yml
+Dockerfile  docker-compose.yml  render.yaml  .env.example  .github/workflows/ci.yml
 README.md  ARCHITECTURE.md  CLAUDE.md
 ```
 

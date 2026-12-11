@@ -44,18 +44,32 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Build image
+      - name: Build image (includes the build-time demo seed, scans and all)
         run: docker build -t drawing-analyzer .
-      - name: Start the container and check it answers
+      - name: Start the container like Render does (DEMO_MODE, PORT) and check it answers
         run: |
-          docker run -d --name app -p 8000:8000 drawing-analyzer
+          docker run -d --name app -e DEMO_MODE=1 -e PORT=10000 -p 8000:10000 drawing-analyzer
           for i in $(seq 1 30); do
             if curl -fs http://localhost:8000/api/health; then echo; break; fi
             sleep 2
           done
-          curl -fs http://localhost:8000/api/health
+          curl -fs http://localhost:8000/api/health | grep -q '"demo":true'
           curl -fs http://localhost:8000/ | grep -q "<title>Drawing Analyzer</title>"
           docker exec app tesseract --version
+          # every seeded sample is already processed, and starting the app queued no new work
+          curl -fs http://localhost:8000/api/documents | python3 -c "
+          import json, sys
+          docs = json.load(sys.stdin)
+          seeded = [d for d in docs if d['seeded']]
+          print(len(seeded), 'seeded documents:', sorted({d['status'] for d in seeded}))
+          assert len(seeded) == 10 and all(d['status'] == 'done' for d in seeded)
+          assert all(d['job']['checkpoints'][-1:] == ['persist'] for d in seeded)"
+          curl -fs http://localhost:8000/api/diffs | python3 -c "
+          import json, sys
+          diffs = json.load(sys.stdin)
+          print(len(diffs), 'diffs:', sorted({d['status'] for d in diffs}))
+          assert len(diffs) == 5 and all(d['status'] == 'done' for d in diffs)"
+          docker exec app sh -c 'ls /app/data; test ! -e /app/data/app.db-wal || echo "(wal recreated by the running app: fine)"'
       - name: Container logs
         if: always()
         run: docker logs app || true

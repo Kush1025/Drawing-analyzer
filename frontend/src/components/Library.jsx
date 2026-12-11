@@ -6,6 +6,8 @@
  * - Documents are grouped by part (the server guesses the group from names like "bracket_revA.pdf").
  * - While any document is still being processed, the list refreshes every 2 seconds so statuses update live.
  * - Tick exactly two documents and press Compare to start a revision diff (the older revision becomes Rev A).
+ *   If those two were already compared, the finished comparison opens instead of computing it again.
+ * - "Comparisons" lists every revision diff made so far (on the public demo: the pre-built sample diffs).
  */
 import React, { useCallback, useEffect, useRef, useState } from "react";
 
@@ -34,6 +36,7 @@ function StatusBadge({ doc }) {
 
 export default function Library() {
   const [docs, setDocs] = useState(null);
+  const [diffs, setDiffs] = useState([]);
   const [error, setError] = useState(null);
   const [uploads, setUploads] = useState([]); // [{name, state, message}]
   const [selected, setSelected] = useState([]); // document ids, in the order they were ticked
@@ -43,8 +46,9 @@ export default function Library() {
 
   const load = useCallback(async () => {
     try {
-      const list = await api.listDocuments();
+      const [list, diffList] = await Promise.all([api.listDocuments(), api.listDiffs()]);
       setDocs(list);
+      setDiffs(diffList);
       setError(null);
       setSelected((sel) => sel.filter((id) => list.some((d) => d.id === id)));
     } catch (err) {
@@ -90,7 +94,8 @@ export default function Library() {
     setComparing(true);
     setError(null);
     try {
-      const diff = await api.createDiff(a.id, b.id);
+      const done = diffs.find((d) => d.doc_a_id === a.id && d.doc_b_id === b.id && d.status === "done");
+      const diff = done || (await api.createDiff(a.id, b.id));
       window.location.hash = `#/diff/${diff.id}`;
     } catch (err) {
       setError(err.message);
@@ -217,6 +222,11 @@ export default function Library() {
                     </td>
                     <td>
                       <a href={`#/doc/${d.id}`}>{d.filename}</a>
+                      {d.seeded && (
+                        <span className="badge" title="One of the demo's sample drawings (can't be deleted)">
+                          sample
+                        </span>
+                      )}
                     </td>
                     <td>{d.revision_label || <span className="muted">—</span>}</td>
                     <td>{KIND_LABEL[d.kind] || d.kind}</td>
@@ -229,9 +239,11 @@ export default function Library() {
                       <button onClick={() => reprocess(d)} disabled={isBusy(d)} title="Run extraction again">
                         Reprocess
                       </button>
-                      <button className="danger" onClick={() => remove(d)} disabled={d.job && d.job.status === "running"}>
-                        Delete
-                      </button>
+                      {!d.seeded && (
+                        <button className="danger" onClick={() => remove(d)} disabled={d.job && d.job.status === "running"}>
+                          Delete
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -239,6 +251,44 @@ export default function Library() {
           </table>
         </section>
       ))}
+
+      {docs && diffs.length > 0 && (
+        <section className="group">
+          <h3>Comparisons</h3>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Rev A → Rev B</th>
+                <th>Status</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody>
+              {diffs.map((df) => {
+                const name = (id) => (docs.find((d) => d.id === id) || {}).filename || `#${id}`;
+                return (
+                  <tr key={df.id} className="clickable" onClick={() => (window.location.hash = `#/diff/${df.id}`)}>
+                    <td>
+                      <a href={`#/diff/${df.id}`}>
+                        {name(df.doc_a_id)} → {name(df.doc_b_id)}
+                      </a>
+                    </td>
+                    <td>
+                      <span className={`badge ${df.status === "done" ? "badge-good" : df.status === "failed" ? "badge-bad" : "badge-busy"}`}>
+                        {df.status}
+                      </span>
+                    </td>
+                    <td className="muted small">
+                      {(df.summary || []).slice(0, 1).join("")}
+                      {(df.summary || []).length > 1 ? ` (+${df.summary.length - 1} more)` : ""}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
     </div>
   );
 }

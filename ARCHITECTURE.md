@@ -233,6 +233,18 @@ The design already separates the parts that need to scale:
   deployment.
 - **One instance only** while on SQLite. For more, switch to Postgres and run separate worker containers with
   `START_WORKER=0` on the API.
+- **The free public demo (`render.yaml`):** Render's free tier has 512 MB, 0.1 CPU, and a disk that is wiped
+  when the service sleeps.
+  - The Dockerfile therefore processes every sample and its diffs **at build time** (`python -m app.demo
+    --build`, into `/app/data`, the runtime path). It then closes SQLite cleanly (WAL checkpoint), so the
+    finished database is part of the image and every wake starts with ready results.
+  - The runtime seeder (`DEMO_MODE=1`) is an idempotent fallback that finds everything and queues nothing.
+  - Measured locally, processing all samples peaked at about 255 MB (Python plus Tesseract). The idle server uses
+    about 165 MB, so no low-memory settings are needed.
+  - Demo mode also blocks deleting the samples (403), limits upload size (413) and uploads per IP (429), and
+    never calls a live LLM unless `DEMO_ALLOW_LLM=1`.
+  - `LLM_CACHE_ONLY=1` replays recorded answers (cache key = the crop's decoded pixels, so it matches across PNG
+    encoders) and never touches the network.
 
 ## 11. Real drawings vs synthetic samples
 
