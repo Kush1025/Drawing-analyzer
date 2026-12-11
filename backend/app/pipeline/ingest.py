@@ -311,8 +311,19 @@ def read_image_pages(path: Path) -> list[np.ndarray]:
     for img in pages:
         if img.dtype != np.uint8:                      # e.g. 16-bit TIFF
             img = cv2.convertScaleAbs(img, alpha=255.0 / max(1, int(img.max())))
-        out.append(img)
+        out.append(flatten_alpha(img))
     return out
+
+
+def flatten_alpha(img: np.ndarray) -> np.ndarray:
+    """A PNG with transparency -> the same drawing on white paper (3 channels).
+
+    Transparent pixels usually hide black, so ignoring the alpha channel would turn the background black.
+    """
+    if img.ndim != 3 or img.shape[2] != 4:
+        return img
+    alpha = img[..., 3:4].astype(np.float32) / 255.0
+    return (img[..., :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)).round().astype(np.uint8)
 
 
 def _ingest_image(path: Path, out: Path) -> list[dict]:

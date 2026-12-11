@@ -1,0 +1,168 @@
+{
+  "dataset": "Voxel51/FloorPlanCAD",
+  "source": "https://huggingface.co/datasets/Voxel51/FloorPlanCAD (original: https://floorplancad.github.io/)",
+  "licence": "CC BY-NC 4.0 per the dataset card text (its metadata header says CC BY-SA 4.0); attribution required, non-commercial use; Rev B images are modified",
+  "citation": "Fan, Zhu, Li, Zhu, Tan. FloorPlanCAD: A Large-Scale CAD Drawing Dataset for Panoptic Symbol Spotting. ICCV 2021.",
+  "generated_by": "samples/fetch_floorplancad.py",
+  "pairs": [
+    {
+      "name": "0000-0003",
+      "source_file": "0000-0003.png",
+      "rev_a": "0000-0003_revA.png",
+      "rev_b": "0000-0003_revB.png",
+      "size_px": [
+        1000,
+        1000
+      ],
+      "seed": 20260301,
+      "edits": [
+        {
+          "what": "erased block of line-work",
+          "kind": "removed",
+          "bbox": [
+            0.274,
+            0.263,
+            0.344,
+            0.333
+          ]
+        },
+        {
+          "what": "new wall with a door",
+          "kind": "added",
+          "bbox": [
+            0.475,
+            0.395,
+            0.635,
+            0.471
+          ]
+        },
+        {
+          "what": "block of line-work shifted",
+          "kind": "moved",
+          "bbox": [
+            0.607,
+            0.669,
+            0.687,
+            0.749
+          ],
+          "bbox_to": [
+            0.585,
+            0.669,
+            0.665,
+            0.749
+          ],
+          "shift_px": [
+            -22,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "0000-0009",
+      "source_file": "0000-0009.png",
+      "rev_a": "0000-0009_revA.png",
+      "rev_b": "0000-0009_revB.png",
+      "size_px": [
+        1000,
+        1000
+      ],
+      "seed": 20260302,
+      "edits": [
+        {
+          "what": "erased block of line-work",
+          "kind": "removed",
+          "bbox": [
+            0.606,
+            0.483,
+            0.676,
+            0.553
+          ]
+        },
+        {
+          "what": "new wall with a door",
+          "kind": "added",
+          "bbox": [
+            0.068,
+            0.384,
+            0.228,
+            0.46
+          ]
+        },
+        {
+          "what": "block of line-work shifted",
+          "kind": "moved",
+          "bbox": [
+            0.37,
+            0.209,
+            0.45,
+            0.289
+          ],
+          "bbox_to": [
+            0.392,
+            0.209,
+            0.472,
+            0.289
+          ],
+          "shift_px": [
+            22,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "0000-0044",
+      "source_file": "0000-0044.png",
+      "rev_a": "0000-0044_revA.png",
+      "rev_b": "0000-0044_revB.png",
+      "size_px": [
+        1000,
+        1000
+      ],
+      "seed": 20260303,
+      "edits": [
+        {
+          "what": "erased block of line-work",
+          "kind": "removed",
+          "bbox": [
+            0.646,
+            0.336,
+            0.716,
+            0.406
+          ]
+        },
+        {
+          "what": "new wall with a door",
+          "kind": "added",
+          "bbox": [
+            0.404,
+            0.229,
+            0.564,
+            0.305
+          ]
+        },
+        {
+          "what": "block of line-work shifted",
+          "kind": "moved",
+          "bbox": [
+            0.077,
+            0.863,
+            0.157,
+            0.943
+          ],
+          "bbox_to": [
+            0.077,
+            0.839,
+            0.157,
+            0.919
+          ],
+          "shift_px": [
+            0,
+            -24
+          ]
+        }
+      ]
+    }
+  ]
+}
