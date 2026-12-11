@@ -281,6 +281,63 @@ in Audit, compare A/B, open the 3D diff.
 
 ---
 
+## Phase 12: Deploy a free public demo link (Render free tier)
+
+Why Render: Hugging Face Docker Spaces now need a paid plan; Vercel/Netlify can't run Tesseract or a background worker.
+Render's free web service runs our Docker image, but it has limits that shape the design:
+512 MB RAM, 0.1 CPU, it sleeps after 15 min idle (about 1 min to wake), and **its disk is wiped** on every
+sleep, restart and redeploy.
+
+**Before this phase:** push the repo to GitHub (public, or private and connected to Render). Create a free account at
+render.com (no card needed for the free web service at the time of writing; check during signup).
+
+**Paste:**
+> Phase 12: prepare a free public demo deployment on Render's free web service (512 MB RAM, 0.1 CPU, ephemeral disk,
+> sleeps after 15 min idle). No paid services.
+> 1. DEMO_MODE env var (default off). When on:
+>    - at startup, if the DB has no documents, automatically upload the committed samples (bracket PDFs A/B, the
+>      floor plans A/B, one FloorPlanCAD pair, the STLs; the scans only if DEMO_INCLUDE_SCANS=1 because OCR is slow on
+>      0.1 CPU), process them in the worker and create the A→B diffs, so a visitor always sees ready results even
+>      after the disk is wiped;
+>    - show a dismissible banner: "Public demo: data resets when the server sleeps. First load may take ~1 minute.";
+>    - documents created by the seeder can't be deleted (403), but visitors may upload their own;
+>    - an upload size limit (MAX_UPLOAD_MB, default 15) enforced while streaming, with a clear 413 error;
+>    - a simple per-IP rate limit on uploads (e.g. 10/hour, in memory, no new library);
+>    - force LLM_PROVIDER=none unless DEMO_ALLOW_LLM=1, so nobody can spend my AI quota.
+> 2. Memory safety for 512 MB: check the peak memory of processing each sample (e.g. with `tracemalloc` or psutil if
+>    already installed; otherwise skip) and, if needed, lower DISPLAY_DPI / MAX_DISPLAY_PX / OCR_TILE_PX via env vars
+>    in the Render config only. Never change the local defaults the tests rely on.
+> 3. Make the container listen on Render's `PORT` env var (default 8000).
+> 4. Add `render.yaml` (Blueprint): one free web service, Docker runtime, healthCheckPath /api/health, envVars
+>    DEMO_MODE=1, LLM_PROVIDER=none and the low-memory settings.
+> 5. Tests: demo seeding is idempotent (a restart doesn't duplicate data), seeded docs can't be deleted, an oversized
+>    upload gets 413, the LLM is forced off in demo mode. The existing tests must still pass with DEMO_MODE off.
+> 6. README "Live demo" section: the link placeholder, what the recruiter should click first, and the honest limits
+>    (cold start, slow scans, data resets).
+> Then give me step-by-step instructions to deploy it from the Render dashboard (New → Blueprint → my repo), and how
+> to read the logs if the build or a health check fails.
+
+**Deploy (you, in the browser):**
+1. Render dashboard → **New → Blueprint** → select your GitHub repo → it reads `render.yaml` → **Apply**.
+2. Wait for the build (first time ~5–10 min) and open the `https://<name>.onrender.com` link.
+3. Wait about 1 minute on the first visit, then check: Library shows the samples as **done**, and the diffs open.
+4. Test from your phone too (a different network = what the recruiter sees).
+
+**Check it yourself:**
+- The link works after 20+ minutes of no use (wake-up works and the demo data reappears).
+- Uploading a 30 MB file is refused politely.
+- Deleting a demo document is refused.
+
+**Before you send the link:** open it yourself ~2 minutes earlier so it's awake when the recruiter clicks.
+In your message include: the link, the GitHub repo link, "first load can take ~1 minute (free hosting)", and
+3 things to try (open bracket_revA.pdf and click a BOM row; open the bracket A→B diff; correct a value and see
+the Audit tab).
+
+**If it runs out of memory** (Render logs show the service restarting during processing): ask Claude Code to lower
+the Render-only memory settings further, or to leave the scans out of the demo seed (the default above).
+
+---
+
 ## If you get stuck
 - **Error you don't understand** → paste it: *"Explain this error simply, find the root cause, fix it, and rerun."*
 - **Claude goes off track** → press `Esc` to stop it, then *"Undo that. Let's go back to the plan: …"* (or `git checkout .`).

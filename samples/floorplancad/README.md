@@ -33,7 +33,8 @@ Redistributing them with attribution is allowed, so they are committed here. If 
 and the non-commercial condition.
 
 ## How Rev B is made
-`samples/fetch_floorplancad.py` (setup instructions in its docstring) applies three edits with a fixed seed per
+`samples/fetch_floorplancad.py` (setup instructions in its docstring; `--count N` fetches N drawings
+instead of the default 3) applies three edits with a fixed seed per
 drawing, so every run produces identical files:
 1. **erase:** one block of line-work is removed (made transparent);
 2. **add:** a new wall (a thick line) and a door (its leaf and a quarter-circle swing) are drawn in an empty area;

@@ -1,0 +1,14 @@
+# Keep the build context small: only backend/ and frontend/ sources are needed.
+.git
+.github
+data
+samples
+**/.venv
+**/.venv-fetch
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+frontend/node_modules
+frontend/dist
+.env
+*.log

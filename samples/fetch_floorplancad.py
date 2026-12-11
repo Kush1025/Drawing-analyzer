@@ -8,11 +8,13 @@ Setup (once; fiftyone is big, so it lives in its own venv and never touches the 
     python -m venv samples/.venv-fetch
     samples\\.venv-fetch\\Scripts\\pip install fiftyone huggingface_hub opencv-python-headless numpy
 Run (from the project root):
-    samples\\.venv-fetch\\Scripts\\python samples/fetch_floorplancad.py
+    samples\\.venv-fetch\\Scripts\\python samples/fetch_floorplancad.py             # the 3 committed pairs
+    samples\\.venv-fetch\\Scripts\\python samples/fetch_floorplancad.py --count 10  # more pairs
+The default (3) reproduces the committed files exactly; a bigger count adds more pairs.
 
 What it does:
-1. ``load_from_hub("Voxel51/FloorPlanCAD", max_samples=3)`` downloads the first 3 drawings (1000x1000 PNGs with a
-   transparent background) into fiftyone's cache.
+1. ``load_from_hub("Voxel51/FloorPlanCAD", max_samples=n)`` downloads the first n drawings (default 3): 1000x1000 PNGs with a
+   transparent background, into fiftyone's cache.
 2. Each one is copied unchanged to ``samples/floorplancad/<name>_revA.png`` (downscaled only if over ~3 MB).
 3. ``<name>_revB.png`` = Rev A plus three deterministic edits (a fixed seed per drawing, so every run gives the same
    files). Edits go only where they make sense and never overlap each other:
@@ -25,6 +27,7 @@ What it does:
 Licence: see samples/floorplancad/README.md (attribution, non-commercial use, Rev B images are modified).
 fiftyone's anonymous usage tracking is switched off below.
 """
+import argparse
 import json
 import os
 import shutil
@@ -159,11 +162,11 @@ def make_rev_b(rev_a: np.ndarray, seed: int):
 # ------------------------------------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------------------------------------
-def main() -> None:
+def main(count: int = COUNT) -> None:
     import fiftyone.utils.huggingface as fouh
 
     OUT.mkdir(exist_ok=True)
-    dataset = fouh.load_from_hub(DATASET, max_samples=COUNT, overwrite=True)
+    dataset = fouh.load_from_hub(DATASET, max_samples=count, overwrite=True)
     pairs = []
     for i, sample in enumerate(dataset):
         src = Path(sample.filepath)
@@ -204,4 +207,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(description="Fetch FloorPlanCAD drawings and make an edited Rev B of each.")
+    ap.add_argument("--count", type=int, default=COUNT, help=f"how many drawings to fetch (default {COUNT})")
+    main(ap.parse_args().count)

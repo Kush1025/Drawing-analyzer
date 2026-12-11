@@ -598,13 +598,19 @@ def build_expected(meshes):
 
     ga, gb = BRACKET_GEOM["A"], BRACKET_GEOM["B"]
     h2a, h2b = hole_centres("A")[1], hole_centres("B")[1]
+    # Hole 4 sits 15 mm in from the right edge, so widening the plate 120 -> 125 moves it 5 mm right too.
+    h4a, h4b = hole_centres("A")[3], hole_centres("B")[3]
     xa1, xb1 = PLATE_X0 + ga["width"], PLATE_X0 + gb["width"]
+
+    def hole_box(c):
+        return norm_bbox_pdf(c[0] - 6, c[1] - 6, c[0] + 6, c[1] + 6)
+
     bracket_regions = [
         dict(what="slot", kind="added", sheet=0, bbox=norm_bbox_pdf(*slot_box("B"))),
-        dict(what="hole 2 (old position)", kind="moved", sheet=0,
-             bbox=norm_bbox_pdf(h2a[0] - 6, h2a[1] - 6, h2a[0] + 6, h2a[1] + 6)),
-        dict(what="hole 2 (new position)", kind="moved", sheet=0,
-             bbox=norm_bbox_pdf(h2b[0] - 6, h2b[1] - 6, h2b[0] + 6, h2b[1] + 6)),
+        dict(what="hole 2 (old position)", kind="moved", sheet=0, bbox=hole_box(h2a)),
+        dict(what="hole 2 (new position)", kind="moved", sheet=0, bbox=hole_box(h2b)),
+        dict(what="hole 4 (old position, follows the right edge)", kind="moved", sheet=0, bbox=hole_box(h4a)),
+        dict(what="hole 4 (new position, follows the right edge)", kind="moved", sheet=0, bbox=hole_box(h4b)),
         dict(what="top chamfers", kind="removed", sheet=0,
              bbox=norm_bbox_pdf(PLATE_X0, PLATE_Y0 + PLATE_H - 3, xa1, PLATE_Y0 + PLATE_H + 1)),
         dict(what="right edge (length 120 -> 125)", kind="modified", sheet=0,
@@ -642,6 +648,8 @@ def build_expected(meshes):
                         dict(old=f"{ga['width']:.2f} ±0.10", new=f"{gb['width']:.2f} ±0.10", critical=False),
                         dict(old="4X Ø12.00 H7", new="4X Ø12.00 H8", critical=True),
                     ],
+                    # "R5.00 TYP" is written just right of the plate, so it moves with the right edge.
+                    "moved": ["R5.00 TYP"],
                     "added": sorted(texts_b - texts_a - {f"{gb['width']:.2f} ±0.10", "4X Ø12.00 H8"}),
                     "removed": sorted(texts_a - texts_b - {f"{ga['width']:.2f} ±0.10", "4X Ø12.00 H7"}),
                 },

@@ -475,6 +475,9 @@
             "critical": true
           }
         ],
+        "moved": [
+          "R5.00 TYP"
+        ],
         "added": [
           "5. TORQUE SCREWS TO 10 NM.",
           "SLOT 25.00 X 10.00 ±0.05"
@@ -515,6 +518,28 @@
             0.4411,
             0.3833,
             0.4815
+          ]
+        },
+        {
+          "what": "hole 4 (old position, follows the right edge)",
+          "kind": "moved",
+          "sheet": 0,
+          "bbox": [
+            0.3786,
+            0.2896,
+            0.4071,
+            0.33
+          ]
+        },
+        {
+          "what": "hole 4 (new position, follows the right edge)",
+          "kind": "moved",
+          "sheet": 0,
+          "bbox": [
+            0.3905,
+            0.2896,
+            0.419,
+            0.33
           ]
         },
         {
@@ -763,6 +788,28 @@
             0.4411,
             0.3833,
             0.4815
+          ]
+        },
+        {
+          "what": "hole 4 (old position, follows the right edge)",
+          "kind": "moved",
+          "sheet": 0,
+          "bbox": [
+            0.3786,
+            0.2896,
+            0.4071,
+            0.33
+          ]
+        },
+        {
+          "what": "hole 4 (new position, follows the right edge)",
+          "kind": "moved",
+          "sheet": 0,
+          "bbox": [
+            0.3905,
+            0.2896,
+            0.419,
+            0.33
           ]
         },
         {

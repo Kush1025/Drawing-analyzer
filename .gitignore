@@ -1,10 +1,24 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# App data: uploads, renders, checkpoints, SQLite, LLM cache
 data/
+
+# Frontend (package-lock.json IS committed: the Dockerfile and CI use `npm ci`)
 node_modules/
+frontend/node_modules/
 frontend/dist/
+
+# Secrets: copy .env.example to .env
 .env
+
 # fiftyone lives in its own venv, only for samples/fetch_floorplancad.py
 samples/.venv-fetch/
+
+# Logs and OS clutter
+*.log
+.DS_Store
+Thumbs.db

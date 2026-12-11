@@ -1,0 +1,27 @@
+# docker compose up --build      -> http://localhost:8000
+# Settings come from .env (copy .env.example) when it exists; every one has a default, so .env is optional.
+services:
+  app:
+    build: .
+    image: drawing-analyzer
+    ports:
+      - "8000:8000"
+    volumes:
+      - drawing-data:/app/data
+    environment:
+      DISPLAY_DPI: ${DISPLAY_DPI:-110}
+      MAX_DISPLAY_PX: ${MAX_DISPLAY_PX:-6000}
+      CROP_DPI: ${CROP_DPI:-300}
+      OCR_TILE_PX: ${OCR_TILE_PX:-2000}
+      OCR_TILE_OVERLAP: ${OCR_TILE_OVERLAP:-200}
+      LLM_PROVIDER: ${LLM_PROVIDER:-none}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_RPM: ${LLM_RPM:-10}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-4}
+      JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-6}
+      START_WORKER: ${START_WORKER:-1}
+    restart: unless-stopped
+
+volumes:
+  drawing-data:

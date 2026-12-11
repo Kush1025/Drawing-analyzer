@@ -225,6 +225,7 @@ def test_diff_bracket_pdf(diffs, expected):
         {(c["old"], c["new"], c["critical"]) for c in want["callouts"]["modified"]}
     assert {c["text"] for c in co["added"]} == set(want["callouts"]["added"])
     assert {c["text"] for c in co["removed"]} == set(want["callouts"]["removed"])
+    assert {c["old"] for c in co["moved"]} == set(want["callouts"]["moved"])
     assert res["text"]["modified"] == []                    # title-block text on sheet 2 is not double-counted
 
     regions = res["regions"]
@@ -264,9 +265,10 @@ def test_diff_scans(diffs, expected):
     regions = res["regions"]
     assert all(r["method"] == "raster" for r in regions)
     # Pixels can't tell "moved" from "removed + added", and a leader line touching an edge joins their blobs,
-    # so on scans a region may also be reported as "modified".
+    # so on scans a region may also be reported as "modified", and a moved shape as "removed" + "added".
     for w in want["geometry_regions"]:
-        assert hit(regions, w, {w["kind"], "modified"}), w["what"]
+        kinds = {w["kind"], "modified"} | ({"added", "removed"} if w["kind"] == "moved" else set())
+        assert hit(regions, w, kinds), w["what"]
     for hole in unchanged_holes():
         assert not [r for r in regions if overlaps(r["bbox"], hole)]
     assert len(regions) <= 25                               # scan noise does not become regions
