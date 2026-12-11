@@ -1,0 +1,47 @@
+# Record real Gemini answers for the public demo's AI replays (samples/llm_cache_seed/).
+#
+# Manual only: GitHub → Actions → "Record LLM cache" → Run workflow. Needs the repository secret GEMINI_API_KEY.
+# It runs the demo samples inside the SAME Docker image that Render builds, so the crops sent to Gemini are exactly
+# the crops the Render build will look up later (OCR-dependent crop boxes match only on the same Tesseract build).
+# The result is a downloadable artifact with the cache files (the model's JSON answers only, never the key).
+name: Record LLM cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Gemini model name, exactly as in Google AI Studio (e.g. a current Flash model). Must match the Dockerfile ARG later."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the secret is set
+        env:
+          LLM_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: test -n "$LLM_API_KEY" || { echo "::error::Add the repository secret GEMINI_API_KEY first"; exit 1; }
+      - name: Build the image (same Dockerfile as Render, without the build-time seed)
+        run: docker build --build-arg DEMO_SEED=0 -t drawing-analyzer .
+      - name: Process the demo samples with the real Gemini API
+        env:
+          LLM_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LLM_MODEL: ${{ inputs.model }}
+        run: |
+          mkdir -p out && chmod 777 out
+          # -e NAME (without =value) passes the variable through without putting the key on the command line
+          docker run --rm -v "$PWD/out:/out" \
+            -e LLM_API_KEY -e LLM_MODEL -e LLM_PROVIDER=gemini \
+            -e DATA_DIR=/tmp/rec -e DEMO_INCLUDE_SCANS=1 -e START_WORKER=0 \
+            drawing-analyzer sh -c 'python -m app.demo --build; s=$?; cp /tmp/rec/llm_cache/*.json /out/ 2>/dev/null; exit $s'
+          echo "recorded answers: $(ls out | wc -l)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llm-cache-${{ inputs.model }}
+          path: out/*.json
+          if-no-files-found: error

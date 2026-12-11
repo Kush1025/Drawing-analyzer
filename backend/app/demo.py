@@ -179,7 +179,9 @@ def build(timeout: float = 3600) -> dict:
         docs = seeded_docs(db)
         report = {"new_jobs": new_jobs, "reseed_created": again, "documents": {}, "diffs": {}, "problems": []}
         for rel, d in sorted(docs.items()):
+            ai = (d.meta or {}).get("ai") or {}
             report["documents"][rel] = d.status
+            report.setdefault("ai", {})[rel] = (ai.get("status") or "-", "; ".join(ai.get("notes") or []))
             if d.status != "done":
                 report["problems"].append(f"document {rel}: {d.status}")
             if not Path(d.stored_path).resolve().is_relative_to(config.DATA_DIR):
@@ -211,7 +213,8 @@ def _main(argv) -> int:
         report["problems"].append(f"SQLite left {left} behind")
     print(f"demo seed into {config.DATA_DIR} ({time.monotonic() - t0:.0f} s, {report['new_jobs']} jobs run)")
     for rel, status in report["documents"].items():
-        print(f"  document {rel:<36} {status}")
+        ai_status, notes = report.get("ai", {}).get(rel, ("-", ""))
+        print(f"  document {rel:<36} {status:<6} AI: {ai_status}" + (f" ({notes})" if notes else ""))
     for label, status in report["diffs"].items():
         print(f"  diff     {label:<36} {status}")
     for p in report["problems"]:
