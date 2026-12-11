@@ -20,7 +20,7 @@ How it works and why: **[ARCHITECTURE.md](ARCHITECTURE.md)**.
 
 ## Live demo
 
-**https://&lt;your-service&gt;.onrender.com** *(placeholder: replace it with your Render URL after deploying)*
+**https://drawing-analyzer-demo.onrender.com/** (free tier: if it has been idle, the first load takes about a minute)
 
 **Click these first:**
 1. **Library → Comparisons → `bracket_revA.pdf → bracket_revB.pdf`** (already computed). It shows the critical fit change `H7 → H8`, BOM item 3 qty 4 → 6, the new slot in green (Overlay
