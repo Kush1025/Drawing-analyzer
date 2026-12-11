@@ -72,8 +72,9 @@ http://localhost:8000. FastAPI serves the built frontend from `frontend/dist`.
 docker compose up --build      # then open http://localhost:8000
 ```
 This uses the multi-stage `Dockerfile` (Node build, then Python + Tesseract) and keeps uploads and the database
-in a named volume. The Docker setup was **not tested locally**, since Docker isn't installed on the development
-machine. `.github/workflows/ci.yml` builds the image and checks `/api/health` on every push to GitHub.
+in a named volume. The Docker setup is **verified by CI**: on every push, `.github/workflows/ci.yml` builds the
+image, starts the container, checks `/api/health`, the served frontend and Tesseract inside it. (It was not run on
+the Windows development machine, which has no Docker.)
 
 The worker can also run on its own, e.g. with the API started with `START_WORKER=0`:
 `python -m app.jobs` (from `backend/`).
@@ -122,7 +123,7 @@ Each upload goes queued → processing → **done** without reloading the page. 
 
 ```powershell
 cd backend; .venv\Scripts\activate
-pytest -q          # 48 tests, about 50 s
+pytest -q          # 49 tests, about 50 s
 ```
 
 - `test_extraction.py`: title block (PDF, SVG and scan), BOM rows and hierarchy, callouts incl. the rotated text

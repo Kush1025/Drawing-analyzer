@@ -62,6 +62,24 @@ def test_bom_rows(samples, expected, group, rev):
     assert bom_tuples(doc) == expected_bom(want_rows)
 
 
+def test_bom_qty_found_when_header_is_misread(expected, monkeypatch):
+    """CI regression: Tesseract 5.5 on Linux misreads the scan's "QTY" header, so that column is unnamed.
+    Here the header name is hidden on purpose; the unnamed column's cells must be re-read and promoted to QTY."""
+    from conftest import SAMPLES
+    from app.pipeline import bom
+    from app.pipeline.ingest import ingest, load_sheet
+
+    for name in ("QTY", "QUANTITY"):
+        monkeypatch.delitem(bom._NAME_TO_COL, name)
+    path = SAMPLES / expected["bracket_scan"]["files"]["A"]
+    summary = ingest(path, "qty_header_misread")
+    result = bom.extract_bom([load_sheet("qty_header_misread", s["index"]) for s in summary["sheets"]],
+                             source_path=path)
+    assert "qty" in result["tables"][0]["columns"]
+    assert [(r["item_no"], r["qty"]) for r in result["rows"]] == \
+        [(r["item_no"], r["qty"]) for r in expected["bracket_scan"]["bom"]["A"]]
+
+
 # ---------------------------------------------------------------------------------------------- callouts
 @pytest.mark.parametrize("rev", ["A", "B"])
 def test_callouts_present(samples, expected, rev):

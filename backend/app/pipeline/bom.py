@@ -304,13 +304,26 @@ def _walk(header, cols, sheet, reader):
 # ------------------------------------------------------------------------------------------------------------
 # 4 + 5: finishing rows
 # ------------------------------------------------------------------------------------------------------------
-def _promote_qty(cols, raw_rows):
-    """No QTY header? An extra column whose cells are mostly small whole numbers becomes QTY."""
+def _promote_qty(cols, raw_rows, reader=None):
+    """No QTY header? An extra column whose cells are mostly small whole numbers becomes QTY.
+
+    On scans the QTY header itself can be misread (one Tesseract build reads it differently), and sparse OCR
+    misses most lone digits, so an unnamed column can look empty. Its empty cells are therefore re-read one by one
+    before deciding.
+    """
     if any(n == "qty" for n, _, _ in cols):
         return cols
     for name, _, _ in cols:
         if not name.startswith("extra_"):
             continue
+        if reader is not None and reader.on:
+            for r in raw_rows:
+                if name in r["cells"]:
+                    continue
+                got = reader.read(r["boxes"][name])
+                if got and got["conf"] >= CELL_MIN_CONF and parse_qty(got["text"]) is not None:
+                    r["cells"][name] = {"text": got["text"], "conf": got["conf"], "bbox": r["boxes"][name],
+                                        "reread": True}
         vals = [r["cells"][name]["text"] for r in raw_rows if name in r["cells"]]
         ints = [v for v in vals if re.fullmatch(r"\d{1,3}", v)]
         if vals and len(ints) >= 0.6 * len(vals):
@@ -376,7 +389,7 @@ def extract_bom(sheets, source_path=None) -> dict:
         for header in _find_headers(sheet):
             cols = _columns(header, sheet)
             raw_rows, info = _walk(header, cols, sheet, reader)
-            cols = _promote_qty(cols, raw_rows)
+            cols = _promote_qty(cols, raw_rows, reader)
             table_rows = [_finish(r, cols, sheet, reader) for r in raw_rows]
             rows += table_rows
             header_boxes += [(sheet["index"], seg["bbox"]) for seg in header["cols"].values()]
