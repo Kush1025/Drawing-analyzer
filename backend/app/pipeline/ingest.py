@@ -149,6 +149,50 @@ def _primitives(drawings) -> list[dict]:
     return prims
 
 
+def vector_items(path, sheet_index: int) -> list[dict]:
+    """Every single drawing item of one vector page (for the revision diff), finer than ``primitives``.
+
+    One path can hold a whole outline, so the diff needs its pieces: each line, curve, rectangle edge and quad edge
+    becomes ``{kind: "l"|"c", pts, bbox, shape}``. ``shape`` is translation-free (relative coordinates, rounded to
+    SHAPE_QUANTUM); a line's two ends are sorted so the drawing direction doesn't matter. Fill-only paths are kept
+    as one ``"f"`` item each (their bbox), since a filled area can't be split into strokes.
+    """
+    def q(v):
+        return round(v / SHAPE_QUANTUM) * SHAPE_QUANTUM
+
+    items = []
+
+    def add(kind, pts):
+        if kind == "l":
+            pts = sorted(pts, key=lambda p: (round(p[0], 1), round(p[1], 1)))
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        x0, y0 = min(xs), min(ys)
+        shape = kind + ";".join(f"{q(x - x0):g}:{q(y - y0):g}" for x, y in pts)
+        items.append({"kind": kind, "pts": [[_r(x), _r(y)] for x, y in pts],
+                      "bbox": [_r(x0), _r(y0), _r(max(xs)), _r(max(ys))], "shape": shape})
+
+    with pymupdf.open(path) as doc:
+        for d in doc[sheet_index].get_drawings():
+            if d.get("type") == "f":
+                r = d["rect"]
+                pts = [(r.x0, r.y0), (r.x1, r.y1)]
+                add("f", pts)
+                continue
+            for item in d["items"]:
+                pts = [(p.x, p.y) for p in _item_points(item)]
+                if item[0] == "l":
+                    add("l", pts)
+                elif item[0] == "c":
+                    add("c", pts)
+                elif item[0] in ("re", "qu"):
+                    if item[0] == "re":
+                        (ax, ay), (bx, by) = pts
+                        pts = [(ax, ay), (bx, ay), (bx, by), (ax, by)]
+                    for k in range(4):
+                        add("l", [pts[k], pts[(k + 1) % 4]])
+    return items
+
+
 def _merge_rulings(lines, tol=1.0) -> list[list[float]]:
     """Merge collinear pieces [pos, start, end] that touch or overlap into one longer line."""
     merged = []

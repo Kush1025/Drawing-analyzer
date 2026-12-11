@@ -5,7 +5,8 @@ A job is a row in the ``jobs`` table. Uploading only creates the row (status ``q
 Steps and checkpoints
 ---------------------
 A drawing goes through  ingest -> title_block -> bom -> callouts -> ai_assist -> persist,  a mesh through
-mesh -> persist. After each step:
+mesh -> persist, and a revision diff (two processed documents) through  metadata -> visual -> finalize
+(the comparisons are in pipeline/diff.py; finalize stores the result on the Diff row). After each step:
   1. its output is written to ``data/work/job_<id>/<step>.json`` (temp file, then rename: never half-written),
   2. the step's name is appended to ``job.checkpoints`` and committed.
 Every step reads its inputs from those files, not from memory. So after a crash or a retry the runner simply skips
@@ -39,11 +40,12 @@ from sqlalchemy import delete, select, update
 
 from app import config
 from app.db import SessionLocal
-from app.models import BomItem, Callout, Correction, Document, Job, Sheet, TitleBlockField
+from app.models import BomItem, Callout, Correction, Diff, Document, Job, Sheet, TitleBlockField
+from app.pipeline import diff as differ
 from app.pipeline import llm
 from app.pipeline.bom import extract_bom, find_header_boxes
 from app.pipeline.callouts import default_excludes, extract_callouts
-from app.pipeline.ingest import crop_png, ingest, load_sheet, write_json_atomic
+from app.pipeline.ingest import crop_png, ingest, load_sheet, vector_items, write_json_atomic
 from app.pipeline.mesh import analyze_mesh
 from app.pipeline.textutils import normalize_bbox, union_bbox
 from app.pipeline.titleblock import LABELS, REQUIRED, extract_title_block, is_valid, needs_ai
@@ -53,6 +55,7 @@ log = logging.getLogger("app.jobs")
 STEPS = {
     "extract": ["ingest", "title_block", "bom", "callouts", "ai_assist", "persist"],
     "mesh": ["mesh", "persist"],
+    "diff": ["metadata", "visual", "finalize"],
 }
 LLM_CONFIDENCE = 0.8
 REVIEW_BELOW = 0.7
@@ -69,11 +72,12 @@ def utcnow() -> datetime:
 # Step context: where a job's files live
 # ------------------------------------------------------------------------------------------------------------
 class Ctx:
-    def __init__(self, job_id: int, doc: Document):
+    def __init__(self, job_id: int, doc: Document | None = None, diff: Diff | None = None):
         self.job_id = job_id
-        self.doc_id = doc.id
-        self.path = doc.stored_path
-        self.kind = doc.kind
+        self.doc_id = doc.id if doc else None
+        self.path = doc.stored_path if doc else None
+        self.kind = doc.kind if doc else "diff"
+        self.diff_id = diff.id if diff else None
         self.dir = config.WORK_DIR / f"job_{job_id}"
         self.messages = []          # extra lines a step wants in the job log
 
@@ -253,8 +257,104 @@ def step_persist(ctx, db):
             "callouts": len(co["callouts"]), "corrections_reapplied": applied, "corrections_unmatched": skipped}
 
 
+# ------------------------------------------------------------------------------------------------------------
+# Diff steps: metadata -> visual -> finalize (the comparisons themselves live in pipeline/diff.py)
+# ------------------------------------------------------------------------------------------------------------
+VECTOR_KINDS = ("pdf", "svg")
+
+
+def _doc_rows(db, doc_id):
+    title = [{"field": f.field, "value": f.value, "needs_review": f.needs_review, "sheet_index": f.sheet_index,
+              "bbox": f.bbox} for f in db.scalars(select(TitleBlockField).where(TitleBlockField.document_id == doc_id))]
+    bom = [{"item_no": b.item_no, "part_number": b.part_number, "name": b.name, "qty": b.qty, "material": b.material,
+            "needs_review": b.needs_review, "sheet_index": b.sheet_index, "bbox": b.bbox}
+           for b in db.scalars(select(BomItem).where(BomItem.document_id == doc_id).order_by(BomItem.id))]
+    callouts = [{"text": c.text, "kind": c.kind, "critical": c.critical, "sheet_index": c.sheet_index,
+                 "bbox": c.bbox, "source": c.source}
+                for c in db.scalars(select(Callout).where(Callout.document_id == doc_id).order_by(Callout.id))]
+    sheets = {s.index: s for s in db.scalars(select(Sheet).where(Sheet.document_id == doc_id))}
+    return title, bom, callouts, sheets
+
+
+def _diff_docs(ctx, db):
+    d = db.get(Diff, ctx.diff_id)
+    return d, db.get(Document, d.doc_a_id), db.get(Document, d.doc_b_id)
+
+
+def _both_vector(a, b, sa, sb):
+    return (a.kind in VECTOR_KINDS and b.kind in VECTOR_KINDS and sa.text_source == "vector"
+            and sb.text_source == "vector" and abs(sa.width - sb.width) <= 1 and abs(sa.height - sb.height) <= 1)
+
+
+def step_diff_metadata(ctx, db):
+    d, a, b = _diff_docs(ctx, db)
+    if a.kind == "mesh":
+        return {"kind": "mesh", "mesh": differ.mesh_property_deltas(a.meta["mesh"], b.meta["mesh"])}
+    ta, ba, ca, sa = _doc_rows(db, a.id)
+    tb, bb, cb, sb = _doc_rows(db, b.id)
+    out = {"kind": "drawing",
+           "title_block": differ.diff_title_block(ta, tb, order=list(LABELS)),
+           "bom": differ.diff_bom(ba, bb),
+           "callouts": differ.diff_texts(ca, cb, same_kind=True),
+           "callouts_uncertain": any(c["source"] == "ocr" for c in ca + cb),
+           "text": {"modified": [], "moved": [], "added": [], "removed": []}}
+    other_a, other_b = [], []
+    for i in sorted(set(sa) & set(sb)):
+        if not _both_vector(a, b, sa[i], sb[i]):
+            continue                      # free text on scans is too noisy to compare word by word
+        for rows, segs_out, doc, sheet in ((ta + ba + ca, other_a, a, sa[i]), (tb + bb + cb, other_b, b, sb[i])):
+            # Title-block fields count on every sheet (each sheet repeats the title block in the same place).
+            covered = [r["bbox"] for r in rows if r["bbox"] and (r["sheet_index"] == i or "field" in r)]
+            segs_out += differ.other_text(load_sheet(doc.id, i)["segments"], i, sheet.width, sheet.height, covered)
+    if other_a or other_b:
+        out["text"] = differ.diff_texts(other_a, other_b, same_kind=False)
+    return out
+
+
+def _gray(path):
+    import cv2
+    import numpy as np
+    return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+
+
+def step_diff_visual(ctx, db):
+    d, a, b = _diff_docs(ctx, db)
+    if a.kind == "mesh":
+        return {"mesh": differ.mesh_surface_diff(a.stored_path, b.stored_path)}
+    sa = {s.index: s for s in db.scalars(select(Sheet).where(Sheet.document_id == a.id))}
+    sb = {s.index: s for s in db.scalars(select(Sheet).where(Sheet.document_id == b.id))}
+    regions, raster = [], {}
+    for i in sorted(set(sa) & set(sb)):
+        if _both_vector(a, b, sa[i], sb[i]):
+            tok_a = vector_items(a.stored_path, i) + differ.text_tokens(load_sheet(a.id, i)["segments"])
+            tok_b = vector_items(b.stored_path, i) + differ.text_tokens(load_sheet(b.id, i)["segments"])
+            found = differ.vector_sheet_diff(tok_a, tok_b, sa[i].width, sa[i].height)
+        else:
+            found, raster[str(i)] = differ.raster_sheet_diff(_gray(sa[i].image_path), _gray(sb[i].image_path))
+        regions += [{**r, "sheet_index": i} for r in found]
+    return {"regions": regions, "raster": raster,
+            "sheets": {"added": sorted(set(sb) - set(sa)), "removed": sorted(set(sa) - set(sb))}}
+
+
+def step_diff_finalize(ctx, db):
+    d, a, b = _diff_docs(ctx, db)
+    meta, visual = ctx.load("metadata"), ctx.load("visual")
+    result = {"doc_a": {"id": a.id, "filename": a.filename, "revision": a.revision_label},
+              "doc_b": {"id": b.id, "filename": b.filename, "revision": b.revision_label}}
+    if meta["kind"] == "mesh":
+        result.update(kind="mesh", mesh={**meta["mesh"], **visual["mesh"]})
+    else:
+        result.update({k: meta[k] for k in ("kind", "title_block", "bom", "callouts", "callouts_uncertain", "text")})
+        result.update(regions=visual["regions"], sheets=visual["sheets"], raster=visual["raster"])
+    result["summary"] = differ.summarize(result)
+    d.result, d.status = result, "done"
+    db.commit()
+    return {"summary": result["summary"]}
+
+
 STEP_FUNCS = {"ingest": step_ingest, "title_block": step_title_block, "bom": step_bom, "callouts": step_callouts,
-              "ai_assist": step_ai_assist, "mesh": step_mesh, "persist": step_persist}
+              "ai_assist": step_ai_assist, "mesh": step_mesh, "persist": step_persist,
+              "metadata": step_diff_metadata, "visual": step_diff_visual, "finalize": step_diff_finalize}
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -358,18 +458,22 @@ def run_job(job_id: int) -> str:
     """Run the remaining steps of one (already claimed) job. Returns the job's final status for this run."""
     with SessionLocal() as db:
         job = db.get(Job, job_id)
-        doc = db.get(Document, job.document_id) if job.document_id else None
-        if job.kind != "extract" or doc is None:
-            job.status, job.error = "failed", f"job kind '{job.kind}' is not implemented yet"
+        if job.kind == "diff":
+            owner = db.get(Diff, job.diff_id) if job.diff_id else None
+            steps, ctx = STEPS["diff"], (Ctx(job.id, diff=owner) if owner else None)
+        else:
+            owner = db.get(Document, job.document_id) if job.document_id else None
+            steps = STEPS["mesh" if owner and owner.kind == "mesh" else "extract"]
+            ctx = Ctx(job.id, doc=owner) if owner else None
+        if job.kind not in ("extract", "diff") or owner is None:
+            job.status, job.error = "failed", f"job {job.kind}: nothing to work on (unknown kind or deleted target)"
             _log(job, job.error)
             db.commit()
             return job.status
 
-        steps = STEPS["mesh" if doc.kind == "mesh" else "extract"]
-        doc.status = "processing"
+        owner.status = "processing"
         _log(job, f"started (attempts so far: {job.attempts})")
         db.commit()
-        ctx = Ctx(job.id, doc)
         try:
             for name in steps:
                 if name in (job.checkpoints or []):
@@ -404,13 +508,14 @@ def run_job(job_id: int) -> str:
         except Exception as e:  # noqa: BLE001 - any step error is recorded on the job
             db.rollback()
             job = db.get(Job, job_id)
-            doc = db.get(Document, job.document_id)
+            owner = db.get(Diff, job.diff_id) if job.kind == "diff" else db.get(Document, job.document_id)
             job.attempts = (job.attempts or 0) + 1
             job.error = f"{e.__class__.__name__}: {e}"
             log.debug("job %s failed:\n%s", job_id, traceback.format_exc())
             if job.attempts >= config.JOB_MAX_ATTEMPTS:
                 job.status = "failed"
-                doc.status = "failed"
+                if owner is not None:
+                    owner.status = "failed"
                 _log(job, f"failed at step {job.current_step} ({job.error}); no attempts left")
             else:
                 delay = min(ERROR_BACKOFF_MAX, ERROR_BACKOFF_BASE * 2 ** (job.attempts - 1))

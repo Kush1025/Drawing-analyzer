@@ -10,6 +10,8 @@ Endpoints, briefly:
   change writes append-only audit rows (who, when, what, old -> new, previous source, why) and the corrected row
   becomes source=manual, confidence=1.0. Audit rows also keep the row's natural key so a reprocess can re-apply them.
 - Queries: audit trail, and BOM search across all documents (q, material, part_number, min_qty).
+- Diffs: POST two processed documents (Rev A, Rev B) to queue a comparison job; GET the result (changes, regions,
+  plain-English summary). Deleting a document also deletes the diffs that use it.
 - Anything else: the built frontend (frontend/dist) if it exists. Unknown /api/... paths always get a JSON 404.
 
 Run:  cd backend && uvicorn app.main:app --reload --port 8000     (interactive docs: /docs)
@@ -26,12 +28,12 @@ from typing import Any
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
 from app import config, jobs
 from app.db import get_db, init_db
-from app.models import BomItem, Callout, Correction, Document, Job, Sheet, TitleBlockField
+from app.models import BomItem, Callout, Correction, Diff, Document, Job, Sheet, TitleBlockField
 from app.pipeline import llm
 from app.pipeline.titleblock import LABELS
 
@@ -221,18 +223,74 @@ def reprocess(doc_id: int, db: Session = Depends(get_db)):
 @app.delete("/api/documents/{doc_id}")
 def delete_document(doc_id: int, db: Session = Depends(get_db)):
     d = get_doc_or_404(db, doc_id)
-    job = latest_job(db, doc_id)
-    if job and job.status == "running":
-        raise HTTPException(409, "document is being processed right now; try again in a moment")
-    job_ids = db.scalars(select(Job.id).where(Job.document_id == doc_id)).all()
+    diff_ids = db.scalars(select(Diff.id).where(or_(Diff.doc_a_id == doc_id, Diff.doc_b_id == doc_id))).all()
+    jobs_q = select(Job).where(or_(Job.document_id == doc_id, Job.diff_id.in_(diff_ids)))
+    all_jobs = db.scalars(jobs_q).all()
+    if any(j.status == "running" for j in all_jobs):
+        raise HTTPException(409, "document (or a diff using it) is being processed right now; try again in a moment")
+    job_ids = [j.id for j in all_jobs]
     stored = Path(d.stored_path)
-    db.delete(d)                      # sheets, extracted rows and jobs go with it; corrections have no FK and stay
+    # Diffs that use this document are meaningless without it: delete them and their jobs explicitly.
+    db.execute(delete(Job).where(Job.id.in_(job_ids)))
+    db.execute(delete(Diff).where(Diff.id.in_(diff_ids)))
+    db.delete(d)                      # sheets and extracted rows go with it; corrections have no FK and stay
     db.commit()
     stored.unlink(missing_ok=True)
     shutil.rmtree(config.RENDER_DIR / str(doc_id), ignore_errors=True)
     for jid in job_ids:
         shutil.rmtree(config.WORK_DIR / f"job_{jid}", ignore_errors=True)
-    return {"deleted": doc_id}
+    return {"deleted": doc_id, "diffs_deleted": list(diff_ids)}
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Revision diffs
+# ------------------------------------------------------------------------------------------------------------
+class DiffBody(BaseModel):
+    doc_a_id: int
+    doc_b_id: int
+
+
+def latest_diff_job(db: Session, diff_id: int) -> Job | None:
+    return db.scalars(select(Job).where(Job.diff_id == diff_id).order_by(Job.id.desc())).first()
+
+
+def ser_diff(df: Diff, job: Job | None, full: bool) -> dict:
+    out = {"id": df.id, "doc_a_id": df.doc_a_id, "doc_b_id": df.doc_b_id, "status": df.status,
+           "created_at": _iso(df.created_at), "job": ser_job(job),
+           "summary": (df.result or {}).get("summary")}
+    if full:
+        out["result"] = df.result
+    return out
+
+
+@app.post("/api/diffs", status_code=202)
+def create_diff(body: DiffBody, db: Session = Depends(get_db)):
+    if body.doc_a_id == body.doc_b_id:
+        raise HTTPException(422, "pick two different documents")
+    a, b = get_doc_or_404(db, body.doc_a_id), get_doc_or_404(db, body.doc_b_id)
+    for d in (a, b):
+        if d.status != "done":
+            raise HTTPException(409, f"document {d.id} ({d.filename}) is not processed yet (status {d.status})")
+    if (a.kind == "mesh") != (b.kind == "mesh"):
+        raise HTTPException(422, "a 3D mesh can only be compared with another mesh, a drawing with a drawing")
+    df = Diff(doc_a_id=a.id, doc_b_id=b.id, status="queued")
+    db.add(df)
+    db.commit()
+    return ser_diff(df, jobs.enqueue(db, "diff", diff_id=df.id), full=False)
+
+
+@app.get("/api/diffs")
+def list_diffs(db: Session = Depends(get_db)):
+    return [ser_diff(df, latest_diff_job(db, df.id), full=False)
+            for df in db.scalars(select(Diff).order_by(Diff.id.desc())).all()]
+
+
+@app.get("/api/diffs/{diff_id}")
+def get_diff(diff_id: int, db: Session = Depends(get_db)):
+    df = db.get(Diff, diff_id)
+    if df is None:
+        raise HTTPException(404, f"diff {diff_id} not found")
+    return ser_diff(df, latest_diff_job(db, diff_id), full=True)
 
 
 # ------------------------------------------------------------------------------------------------------------

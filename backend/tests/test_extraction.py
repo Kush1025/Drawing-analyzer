@@ -256,7 +256,7 @@ def test_delete_keeps_audit_rows(client, upload_and_process):
     stored = Path(config.UPLOAD_DIR).glob("*floorplan_revA.svg")
     stored_before = len(list(stored))
 
-    assert client.delete(f"/api/documents/{doc['id']}").json() == {"deleted": doc["id"]}
+    assert client.delete(f"/api/documents/{doc['id']}").json() == {"deleted": doc["id"], "diffs_deleted": []}
     assert client.get(f"/api/documents/{doc['id']}").status_code == 404
     assert client.get("/api/bom", params={"document_id": doc["id"]}).json() == []
     assert not (config.RENDER_DIR / str(doc["id"])).exists()
